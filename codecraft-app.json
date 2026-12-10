@@ -1,0 +1,142 @@
+{
+  "manifest_version": 1,
+  "identity": {
+    "app_id": "14295",
+    "remote_type": "Global",
+    "org_id": "59827850604992",
+    "account": "TaurusAgent Liang",
+    "created_at": "2026-12-10T15:31:10Z"
+  },
+  "info": {
+    "app_name": "Muse_Sticky",
+    "excerpt": "專為 reTerminal Sticky 打造的繁體中文 Muse AI 隨身助理，整合語音對話、注音鍵盤與天氣／股市／行事曆／番茄鐘工具。",
+    "scene": "1",
+    "license": "",
+    "author": "TaurusAgent Liang",
+    "allow_clone": 1,
+    "allow_commerce": 0,
+    "activity_id": null
+  },
+  "images": [
+    {
+      "path": "assets/Taurus_Muse_v21_Upgraded_UI_Preview.png",
+      "sha256": "5a323f060389124bc8072cdb1c3e6b7503e061c5375997e2fe8ba2b84d8dd023",
+      "file_url": "https://sensecraft-statics.seeed.cc/refer/pic/1796916534708_F77nwJ_Taurus_Muse_v21_Upgraded_UI_Preview.png",
+      "role": "cover"
+    },
+    {
+      "path": "assets/Taurus_Muse_System_Screens_Sim.png",
+      "sha256": "216025f44a853b40e440060d8bb724d59df0b9eb440b9b78ab01e136e24ad6d6",
+      "file_url": "https://sensecraft-statics.seeed.cc/refer/pic/1796916536891_ujE9oU_Taurus_Muse_System_Screens_Sim.png",
+      "role": "gallery"
+    },
+    {
+      "path": "assets/Taurus_Muse_v22_Games_DualBoot_Preview.png",
+      "sha256": "83c45651d410cccbf3a35ebba6935126ddd48273384feb1596696d1b3f595abd",
+      "file_url": "https://sensecraft-statics.seeed.cc/refer/pic/1796916537691_W1cWhs_Taurus_Muse_v22_Games_DualBoot_Preview.png",
+      "role": "gallery"
+    },
+    {
+      "path": "assets/Taurus_Muse_UI_Sim_Portrait_Landscape.png",
+      "sha256": "af688e2f764b8763045cdfa6c5cd6c722bdb29e4b97c2668310cc61a260e4cb1",
+      "file_url": "https://sensecraft-statics.seeed.cc/refer/pic/1796917177083_WHPKEo_Taurus_Muse_UI_Sim_Portrait_Landscape.png",
+      "role": "gallery"
+    },
+    {
+      "path": "assets/Taurus_Muse_UI_Sim_Symbols_EN.png",
+      "sha256": "2b10c2578e708482fa8cad785b1fe01e5717ccc335359777cc6ccdfdca713d38",
+      "file_url": "https://sensecraft-statics.seeed.cc/refer/pic/1796917179369_mNijy8_Taurus_Muse_UI_Sim_Symbols_EN.png",
+      "role": "gallery"
+    }
+  ],
+  "deployment": {
+    "blocks": [
+      {
+        "id": "intro_1",
+        "type": "paragraph",
+        "content": "Muse_Sticky 是專為 reTerminal Sticky 打造的繁體中文 AI 隨身助理韌體，結合 Muse Gadget 語音對話與注音／英文輸入法，並在 3.97 吋電子紙上提供低殘影局部刷新體驗。",
+        "indent": 0
+      },
+      {
+        "id": "intro_2",
+        "type": "paragraph",
+        "content": "內建天氣自動定位與每 2 小時預報、台美股看盤、行事曆備忘、便利貼塗鴉與番茄鐘等工具，支援 AI 鍵長按語音提問與離線對話紀錄瀏覽。首次使用需透過下方工具燒錄 Muse Gadget 韌體並輸入您的 Muse SDK Token。",
+        "indent": 0
+      },
+      {
+        "id": "step_1",
+        "type": "step",
+        "title": "準備硬體與 Muse SDK Token",
+        "content": "準備硬體與 Muse SDK Token",
+        "expanded": true,
+        "indent": 0
+      },
+      {
+        "id": "para_1",
+        "type": "paragraph",
+        "content": "使用 USB-C 傳輸線將 reTerminal Sticky 連接至電腦（確認序列埠驅動正常），並先於 Muse 平台取得您的裝置 SDK Token（格式為 <code>mgst_...</code>）備用。",
+        "indent": 0
+      },
+      {
+        "id": "step_2",
+        "type": "step",
+        "title": "燒錄 Muse_Sticky 韌體",
+        "content": "燒錄 Muse_Sticky 韌體",
+        "expanded": true,
+        "indent": 0
+      },
+      {
+        "id": "para_2",
+        "type": "paragraph",
+        "content": "點擊下方燒錄工具，選擇 reTerminal Sticky 對應的序列埠並貼上您的 Muse SDK Token，完成後依畫面提示重啟裝置。",
+        "indent": 0
+      },
+      {
+        "id": "ff_1",
+        "type": "flash-firmware",
+        "config": {
+          "device_id": "100056818",
+          "device_type": "61",
+          "flash_mode": "bin",
+          "firmware_url": "https://sensecraft-statics.seeed.cc/refer/firmware/59827850604992/1796916538576_WS44rH_muse-sticky-v2.9.35-muse-gadget.bin",
+          "firmware_name": "muse-sticky-v2.9.35-muse-gadget.bin",
+          "firmware_size": "3477504",
+          "flash_address": "0x0",
+          "muse_gadget": true,
+          "full_flash": false
+        }
+      },
+      {
+        "id": "step_3",
+        "type": "step",
+        "title": "開始使用語音與繁中助理",
+        "content": "開始使用語音與繁中助理",
+        "expanded": true,
+        "indent": 0
+      },
+      {
+        "id": "para_3",
+        "type": "paragraph",
+        "content": "完成開機並連線 Wi-Fi 後，畫面顯示待機介面即可按住右側 AI 鍵進行語音提問，或點擊右下角切換繁體中文注音與英文鍵盤，亦可左右滑動開啟天氣、股市、行事曆、便利貼與番茄鐘工具。",
+        "indent": 0
+      }
+    ]
+  },
+  "bom": {
+    "materials": [
+      {
+        "id": "100056818",
+        "name": "reTerminal Sticky",
+        "quantity": "1",
+        "note": "主控與 3.97 吋四灰階電子紙裝置（內建麥克風、SHT40、IMU、RTC 與電池）",
+        "buy_url": "https://www.seeedstudio.com/reTerminal-Sticky-p-6861.html?___store=retailer"
+      }
+    ]
+  },
+  "sync": {
+    "local_revision": 2,
+    "last_pushed_revision": 2,
+    "last_pushed_at": "2026-12-10T15:42:15Z",
+    "last_pushed_hash": "sha256:13da5ca561493e5d224e18eb81fdced5c5e668e49b595185bb048857e16149c5"
+  }
+}

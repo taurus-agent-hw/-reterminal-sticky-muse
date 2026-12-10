@@ -1,0 +1,5 @@
+.sensecraft/
+*.env
+muse.env
+build/
+managed_components/
