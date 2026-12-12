@@ -69,11 +69,13 @@ def read_key():
             tty.setraw(fd)
             ch = sys.stdin.read(1)
             if ch == "\x1b":
-                nxt = sys.stdin.read(2)
-                if nxt == "[A":
-                    return "UP"
-                if nxt == "[B":
-                    return "DOWN"
+                import select
+                if select.select([sys.stdin], [], [], 0.05)[0]:
+                    nxt = sys.stdin.read(2)
+                    if nxt == "[A":
+                        return "UP"
+                    if nxt == "[B":
+                        return "DOWN"
                 return "ESC"
             if ch in ("\r", "\n"):
                 return "ENTER"
@@ -275,6 +277,29 @@ def usb_hard_reset(port, show_log_sec=0.0):
         return False
 
 
+def atomic_decompress_xz(xz_path, out_path, label):
+    if os.path.exists(out_path) or not os.path.exists(xz_path):
+        return
+    print(f"{C_CYAN}[初始化] 正在解壓縮{label}...{C_RESET}")
+    tmp_path = out_path + ".tmp"
+    try:
+        with lzma.open(xz_path, "rb") as fin, open(tmp_path, "wb") as fout:
+            while True:
+                chunk = fin.read(262144)
+                if not chunk:
+                    break
+                fout.write(chunk)
+        os.replace(tmp_path, out_path)
+    except Exception as exc:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        print(f"{C_RED}[錯誤] 解壓縮 {os.path.basename(xz_path)} 失敗：{exc}{C_RESET}")
+        sys.exit(1)
+
+
 def run_apply_env(port, wait_boot=False):
     if not os.path.exists(ENV_FILE):
         print(f"\n{C_YELLOW}[提示] 尚未建立 muse.env。{C_RESET}")
@@ -283,14 +308,19 @@ def run_apply_env(port, wait_boot=False):
         return
     extra = ["--wait-boot", "25"] if wait_boot else []
     if wait_boot:
-        print(f"\n{C_CYAN}[環境寫入] 偵測到 muse.env，自動等待裝置完成首次開機並寫入設定（最長 25 秒）...{C_RESET}")
-        time.sleep(2)
+        print(f"\n{C_CYAN}[環境寫入] 偵測到 muse.env，等待 USB 序列埠重新列舉並寫入設定（最長 25 秒）...{C_RESET}")
+        from serial.tools import list_ports
+        for _ in range(10):
+            if any(p.device == port for p in list_ports.comports()):
+                break
+            time.sleep(0.5)
+        time.sleep(1.5)
     rc = subprocess.call([
         sys.executable, os.path.join(BASE_DIR, "apply_env.py"),
         "--port", port, "--env", ENV_FILE
     ] + extra)
     if rc != 0:
-        print(f"{C_YELLOW}[警告] muse.env 寫入未完全成功，可稍後從主選單再試一次。{C_RESET}")
+        print(f"{C_YELLOW}[警告] muse.env 寫入未完全成功 (exit={rc})，可稍後從主選單再試一次。{C_RESET}")
 
 
 def main():
@@ -311,26 +341,17 @@ def main():
 
     cp_path = os.path.join(BINS_DIR, "crossplay_r148_ota2.bin")
     cp_xz_path = os.path.join(BINS_DIR, "crossplay_r148_ota2.bin.xz")
-    if not os.path.exists(cp_path) and os.path.exists(cp_xz_path):
-        print(f"{C_CYAN}[初始化] 正在解壓縮 CrossPlay R148 韌體映像...{C_RESET}")
-        with lzma.open(cp_xz_path, "rb") as fin, open(cp_path, "wb") as fout:
-            fout.write(fin.read())
+    atomic_decompress_xz(cp_xz_path, cp_path, " CrossPlay R148 韌體映像")
     has_cp = os.path.exists(cp_path)
     dict_path = os.path.join(BINS_DIR, "sticky_zhuyin_dict.bin")
     has_dict = os.path.exists(dict_path)
     font_path = os.path.join(BINS_DIR, "sticky_cjk_tc_mirror.bin")
     font_xz_path = os.path.join(BINS_DIR, "sticky_cjk_tc_mirror.bin.xz")
-    if not os.path.exists(font_path) and os.path.exists(font_xz_path):
-        print(f"{C_CYAN}[初始化] 正在解壓縮共用繁中向量字型鏡像...{C_RESET}")
-        with lzma.open(font_xz_path, "rb") as fin, open(font_path, "wb") as fout:
-            fout.write(fin.read())
+    atomic_decompress_xz(font_xz_path, font_path, "共用繁中向量字型鏡像")
     has_font = os.path.exists(font_path)
     ime_v2_path = os.path.join(BINS_DIR, "taurus_ime_v2.bin")
     ime_v2_xz_path = os.path.join(BINS_DIR, "taurus_ime_v2.bin.xz")
-    if not os.path.exists(ime_v2_path) and os.path.exists(ime_v2_xz_path):
-        print(f"{C_CYAN}[初始化] 正在解壓縮共用 McBopomofo 整句詞庫 (taurus_ime_v2.bin)...{C_RESET}")
-        with lzma.open(ime_v2_xz_path, "rb") as fin, open(ime_v2_path, "wb") as fout:
-            fout.write(fin.read())
+    atomic_decompress_xz(ime_v2_xz_path, ime_v2_path, "共用 McBopomofo 整句詞庫 (taurus_ime_v2.bin)")
     has_ime_v2 = os.path.exists(ime_v2_path)
 
     port, port_desc = select_port()
@@ -344,25 +365,25 @@ def main():
             else f"{C_YELLOW}尚未建立 muse.env（可複製 muse.env.example 填入設定）{C_RESET}"
         )
         dual_status = (
-            f"{C_GREEN}已內含 Muse v2.9.35 (ota_0) + CrossPlay R148 繁中整合版 (ota_2) + 共用注音詞庫與繁中向量字型{C_RESET}"
+            f"{C_GREEN}已內含 Muse v2.9.45 (ota_0) + CrossPlay R148 繁中整合版 (ota_1) + 共用注音詞庫與繁中向量字型{C_RESET}"
             if has_cp
-            else f"{C_YELLOW}僅含 Muse v2.9.35 (ota_0){C_RESET}"
+            else f"{C_YELLOW}僅含 Muse v2.9.45 (ota_0){C_RESET}"
         )
 
         options = [
             (
                 "full_dual",
-                "[1] 全機清空重刷：32MB 統一分區表 + Muse v2.9.35 + CrossPlay R148 + 共用繁中字型  ★推薦",
+                "[1] 全機清空重刷：32MB 統一分區表 + Muse v2.9.45 + CrossPlay R148 + 共用繁中字型  ★推薦",
                 "清空並重建統一 32MB 分區（含 chat_hist 與 8MB 共用 storage），刷完自動套用 muse.env"
             ),
             (
                 "upgrade_dual",
-                "[2] 保留設定升級雙系統：更新分區表 + Muse v2.9.35 + CrossPlay R148 + 共用字型/詞庫",
+                "[2] 保留設定升級雙系統：更新分區表 + Muse v2.9.45 + CrossPlay R148 + 共用字型/詞庫",
                 "不清空 NVS（保留 Wi-Fi / Token / 遊戲最高分），一次同步更新雙系統、注音詞庫與共用繁中字型"
             ),
             (
                 "fast_muse",
-                "[3] 快速僅升級 Muse v2.9.35（保留 Wi-Fi / Token 與既有 ota_2）",
+                "[3] 快速僅升級 Muse v2.9.45（保留 Wi-Fi / Token 與既有 ota_1）",
                 "僅覆寫 ota_0 (0x20000)，不更動 NVS 設定與 CrossPlay"
             ),
             (
@@ -388,7 +409,7 @@ def main():
         ]
 
         choice = arrow_menu(
-            "Seeed reTerminal Sticky - 一鍵重刷與環境寫入工具 (Muse v2.9.35 + CrossPlay R148)",
+            "Seeed reTerminal Sticky - 一鍵重刷與環境寫入工具 (Muse v2.9.45 + CrossPlay R148)",
             [
                 f"目前鎖定序列埠：{C_GREEN}{port}{C_RESET} ({port_desc})",
                 f"雙系統映像狀態：{dual_status}",
@@ -434,6 +455,7 @@ def main():
         elif choice == "upgrade_dual":
             pairs = [
                 ("0x8000", os.path.join(BINS_DIR, "partition-table.bin")),
+                ("0x15000", os.path.join(BINS_DIR, "ota_data_initial.bin")),
                 ("0x17000", os.path.join(BINS_DIR, "phy_init_data.bin")),
                 ("0x20000", os.path.join(BINS_DIR, "muse-gadget.bin")),
             ]
@@ -445,7 +467,7 @@ def main():
                 pairs.append(("0x1860000", font_path))
             if has_ime_v2:
                 pairs.append(("0x1D00000", ime_v2_path))
-            ok = run_flash(port, "保留設定升級雙系統（Muse v2.9.35 + CrossPlay R148 + 共用字型）", pairs, erase_all=False)
+            ok = run_flash(port, "保留設定升級雙系統（Muse v2.9.45 + CrossPlay R148 + 共用字型）", pairs, erase_all=False)
             if ok:
                 time.sleep(0.4)
                 usb_hard_reset(port, show_log_sec=0.0)
@@ -454,12 +476,13 @@ def main():
         elif choice == "fast_muse":
             pairs = [
                 ("0x8000", os.path.join(BINS_DIR, "partition-table.bin")),
+                ("0x15000", os.path.join(BINS_DIR, "ota_data_initial.bin")),
                 ("0x17000", os.path.join(BINS_DIR, "phy_init_data.bin")),
                 ("0x20000", os.path.join(BINS_DIR, "muse-gadget.bin")),
             ]
             if has_ime_v2:
                 pairs.append(("0x1D00000", ime_v2_path))
-            ok = run_flash(port, "快速僅升級 Muse v2.9.35 (保留設定與 ota_2)", pairs, erase_all=False)
+            ok = run_flash(port, "快速僅升級 Muse v2.9.45 (保留設定與 ota_1)", pairs, erase_all=False)
             if ok:
                 input("\n按 [Enter] 返回主選單...")
 
@@ -475,4 +498,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\n[離開] 使用者中斷操作。")
+        sys.exit(0)
