@@ -199,7 +199,7 @@ def build_write_cmd(port, write_pairs, erase_all=False):
         sys.executable, "-m", "esptool",
         "--chip", "esp32s3",
         "-p", port,
-        "-b", "460800",
+        "-b", os.environ.get("STICKY_FLASH_BAUD", "921600"),
         "--before", "default-reset" if v5 else "default_reset",
         "--after", "hard-reset" if v5 else "hard_reset",
         "write-flash" if v5 else "write_flash",
@@ -365,25 +365,25 @@ def main():
             else f"{C_YELLOW}尚未建立 muse.env（可複製 muse.env.example 填入設定）{C_RESET}"
         )
         dual_status = (
-            f"{C_GREEN}已內含 Muse v2.9.45 (ota_0) + CrossPlay R148 繁中整合版 (ota_1) + 共用注音詞庫與繁中向量字型{C_RESET}"
+            f"{C_GREEN}已內含 Muse v2.9.54 (ota_0) + CrossPlay R148 繁中整合版 (ota_1) + 共用注音詞庫與繁中向量字型{C_RESET}"
             if has_cp
-            else f"{C_YELLOW}僅含 Muse v2.9.45 (ota_0){C_RESET}"
+            else f"{C_YELLOW}僅含 Muse v2.9.54 (ota_0){C_RESET}"
         )
 
         options = [
             (
                 "full_dual",
-                "[1] 全機清空重刷：32MB 統一分區表 + Muse v2.9.45 + CrossPlay R148 + 共用繁中字型  ★推薦",
+                "[1] 全機清空重刷：32MB 統一分區表 + Muse v2.9.54 + CrossPlay R148 + 共用繁中字型  ★推薦",
                 "清空並重建統一 32MB 分區（含 chat_hist 與 8MB 共用 storage），刷完自動套用 muse.env"
             ),
             (
                 "upgrade_dual",
-                "[2] 保留設定升級雙系統：更新分區表 + Muse v2.9.45 + CrossPlay R148 + 共用字型/詞庫",
+                "[2] 保留設定升級雙系統：更新分區表 + Muse v2.9.54 + CrossPlay R148 + 共用字型/詞庫",
                 "不清空 NVS（保留 Wi-Fi / Token / 遊戲最高分），一次同步更新雙系統、注音詞庫與共用繁中字型"
             ),
             (
                 "fast_muse",
-                "[3] 快速僅升級 Muse v2.9.45（保留 Wi-Fi / Token 與既有 ota_1）",
+                "[3] 快速僅升級 Muse v2.9.54（保留 Wi-Fi / Token 與既有 ota_1）",
                 "僅覆寫 ota_0 (0x20000)，不更動 NVS 設定與 CrossPlay"
             ),
             (
@@ -409,7 +409,7 @@ def main():
         ]
 
         choice = arrow_menu(
-            "Seeed reTerminal Sticky - 一鍵重刷與環境寫入工具 (Muse v2.9.45 + CrossPlay R148)",
+            "Seeed reTerminal Sticky - 一鍵重刷與環境寫入工具 (Muse v2.9.54 + CrossPlay R148)",
             [
                 f"目前鎖定序列埠：{C_GREEN}{port}{C_RESET} ({port_desc})",
                 f"雙系統映像狀態：{dual_status}",
@@ -467,7 +467,7 @@ def main():
                 pairs.append(("0x1860000", font_path))
             if has_ime_v2:
                 pairs.append(("0x1D00000", ime_v2_path))
-            ok = run_flash(port, "保留設定升級雙系統（Muse v2.9.45 + CrossPlay R148 + 共用字型）", pairs, erase_all=False)
+            ok = run_flash(port, "保留設定升級雙系統（Muse v2.9.54 + CrossPlay R148 + 共用字型）", pairs, erase_all=False)
             if ok:
                 time.sleep(0.4)
                 usb_hard_reset(port, show_log_sec=0.0)
@@ -482,7 +482,7 @@ def main():
             ]
             if has_ime_v2:
                 pairs.append(("0x1D00000", ime_v2_path))
-            ok = run_flash(port, "快速僅升級 Muse v2.9.45 (保留設定與 ota_1)", pairs, erase_all=False)
+            ok = run_flash(port, "快速僅升級 Muse v2.9.54 (保留設定與 ota_1)", pairs, erase_all=False)
             if ok:
                 input("\n按 [Enter] 返回主選單...")
 
