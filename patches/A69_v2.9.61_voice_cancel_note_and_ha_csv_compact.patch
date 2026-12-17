@@ -1,0 +1,143 @@
+--- a/components/muse/muse_voice.h
++++ b/components/muse/muse_voice.h
+@@ -121,6 +121,7 @@
+  * decides the press (a tap resumes it, a hold claims the turn): the
+  * barge-in echo rule (mg_proto_barge_pause). */
+ void muse_voice_talk_pressed(void);
++void muse_voice_cancel_note(void);   /* abort active recording without sending */
+ /* Where the voice task is (a static string) and for how long, *ms: the
+  * input task's stuck-task report (muse_input.c) and the console's voice?. */
+ const char *muse_voice_where(uint32_t *ms);
+--- a/components/muse/muse_voice.c
++++ b/components/muse/muse_voice.c
+@@ -416,6 +416,8 @@
+     }
+ }
+ 
++static atomic_bool s_cancel_note;
++void muse_voice_cancel_note(void) { atomic_store(&s_cancel_note, true); }
+ void muse_voice_cancel_shutdown(void) { atomic_store(&s_shutdown, false); }
+ 
+ /* The caption while a link comes up: a call connecting, or a press while a
+@@ -917,6 +919,7 @@
+         free(s_rec);   /* can_record() allocated it for this note */
+         s_rec = NULL;
+         muse_wakeword_turn_ended();
++        if (user_cancelled) muse_state_set_caption("%s", "已取消錄音");
+         if (cap) why[0] = '\0';
+         *held = 0;
+         return false;
+@@ -924,6 +927,7 @@
+ #endif
+     muse_state_set_own_turn(true);   /* a press's turn: the panel stays lit until done */
+     muse_state_set_mode(MUSE_MODE_LISTENING);
++    atomic_store(&s_cancel_note, false);
+     muse_state_set_progress(0);
+ #if CONFIG_MUSE_WAKEWORD_ENABLE
+     s_button_recording = !seeded;
+@@ -987,7 +991,7 @@
+     bool had_speech = false;
+     size_t silent_frames = 0;
+ #endif
+-    while (n + MUSE_AUDIO_CHUNK <= stop_at && !hands_free_off()) {
++    while (n + MUSE_AUDIO_CHUNK <= stop_at && !hands_free_off() && !atomic_load(&s_cancel_note)) {
+         if (muse_audio_read(s_chunk, MUSE_AUDIO_CHUNK) != ESP_OK) {
+             s_capture_failed = !released;
+             break;
+@@ -1080,7 +1084,8 @@
+         muse_eink_taurus_notify_voice_stopped();
+     }
+ #endif
+-    if (hands_free_off()) {
++    bool user_cancelled = atomic_exchange(&s_cancel_note, false);
++    if (hands_free_off() || user_cancelled) {
+         /* Listening was turned off: drop the note, abandon a streamed start. */
+         if (s_live) muse_hatch_turn_cancel();
+         s_live = false;
+@@ -1420,7 +1425,12 @@
+     muse_state_set_caption("%s", "");   /* no "Listening" text: the ring says it */
+     int settle = barge_in ? SETTLE_CHUNKS : 0;
+     toggle_t result = TOGGLE_RECORD;
++    atomic_store(&s_cancel_note, false);
+     for (size_t captured = 0; captured < NOTE_MIN_RECORD_FRAMES;) {
++        if (atomic_exchange(&s_cancel_note, false)) {
++            result = TOGGLE_CANCELLED;
++            break;
++        }
+         if (atomic_load(&s_shutdown) || s_press_input_epoch != muse_input_call_epoch()) {
+             result = TOGGLE_CANCELLED;
+             break;
+--- a/components/muse/eink/muse_eink_ha.cpp
++++ b/components/muse/eink/muse_eink_ha.cpp
+@@ -1485,7 +1485,7 @@
+     cJSON *out = cJSON_CreateObject();
+     if (!out) { free(tmp); return nullptr; }
+     const bool cfg = (tmp->ha_url[0] != '\0' && tmp->ha_token[0] != '\0');
+-    cJSON_AddBoolToObject(out, "configured", cfg);
++    cJSON_AddNumberToObject(out, "cfg", cfg ? 1 : 0);
+ 
+     char *hbuf = nullptr;
+     if (cfg) {
+@@ -1494,7 +1494,12 @@
+     }
+ 
+     bool ha_reachable = true;
+-    cJSON *arr = cJSON_CreateArray();
++    /* Ultra-compact CSV-like table to minimize LLM token overhead:
++     * i=slot,k=kind,n=label,o=on(0/1),p=pct,K=kelvin(lights only) */
++    char csv[768];
++    size_t pos = 0;
++    int hdr = snprintf(csv, sizeof(csv), "i,k,n,o,p,K");
++    if (hdr > 0) pos = (size_t)hdr;
+     for (int i = 0; i < kDevSlots; ++i) {
+         HaSlot slot = tmp->slots[i];
+         if (cfg && hbuf && ha_reachable) {
+@@ -1507,23 +1512,25 @@
+                 ha_reachable = false;
+             }
+         }
+-        cJSON *it = cJSON_CreateObject();
+-        if (it) {
+-            cJSON_AddNumberToObject(it, "slot", i);
+-            cJSON_AddStringToObject(it, "entity", slot.entity);
+-            cJSON_AddStringToObject(it, "label", slot.label);
+-            cJSON_AddStringToObject(it, "kind", slot_domain(slot_kind(slot.entity)));
+-            cJSON_AddBoolToObject(it, "valid", slot.valid);
+-            cJSON_AddBoolToObject(it, "is_on", slot.is_on);
+-            cJSON_AddNumberToObject(it, "pct", slot.pct);
++        if (pos + 1 < sizeof(csv)) {
++            int n = 0;
+             if (slot_kind(slot.entity) == HaKind::Light) {
+-                cJSON_AddNumberToObject(it, "kelvin", slot.kelvin);
++                n = snprintf(csv + pos, sizeof(csv) - pos, "\n%d,%s,%s,%d,%d,%d",
++                             i, slot_domain(slot_kind(slot.entity)), slot.label,
++                             slot.is_on ? 1 : 0, slot.pct, slot.kelvin);
++            } else {
++                n = snprintf(csv + pos, sizeof(csv) - pos, "\n%d,%s,%s,%d,%d,",
++                             i, slot_domain(slot_kind(slot.entity)), slot.label,
++                             slot.is_on ? 1 : 0, slot.pct);
++            }
++            if (n > 0) {
++                size_t rem = sizeof(csv) - 1 - pos;
++                pos += ((size_t)n < rem) ? (size_t)n : rem;
+             }
+-            cJSON_AddItemToArray(arr, it);
+         }
+     }
+-    cJSON_AddBoolToObject(out, "reachable", cfg ? ha_reachable : false);
+-    cJSON_AddItemToObject(out, "slots", arr);
++    cJSON_AddNumberToObject(out, "ok", (cfg && ha_reachable) ? 1 : 0);
++    cJSON_AddStringToObject(out, "csv", csv);
+     if (hbuf) free(hbuf);
+     ha_secure_zero(tmp->ha_token, sizeof(tmp->ha_token));
+     free(tmp);
+--- a/main/guide.md
++++ b/main/guide.md
+@@ -18,6 +18,7 @@
+ - `files.op`: `action=list|write|read|delete|mkdir` (`dir`, `path`, `data_b64`, `offset`, `length`, `limit`, `append`, `sha256`).
+ - `dict.op`: `action=list|export|import|clear` (`data`, `path`, `mode=merge|replace`, `limit`, `offset`).
+ - `audio.play`: `action=beep|tone|stop` (`pattern`, `freq_hz`, `duration_ms`, `volume`).
++- `ha.op`: `action=list|control` (`target`, `op`, `pct`, `kelvin`); `list` returns compact CSV `i,k,n,o,p,K`.
+ 
+ ## Status
+ | Light | Screen | Meaning |

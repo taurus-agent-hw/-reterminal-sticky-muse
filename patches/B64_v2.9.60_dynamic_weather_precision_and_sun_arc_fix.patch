@@ -1,0 +1,170 @@
+--- a/components/muse/eink/muse_eink_weather.cpp
++++ b/components/muse/eink/muse_eink_weather.cpp
+@@ -400,34 +400,127 @@
+     return false;
+ }
+ 
+-static void detect_ip_location(char *buf, size_t cap)
++static bool reverse_geocode_district(double lat, double lon, char *buf, size_t cap, char *out_name, size_t out_cap)
+ {
+-    if (!http_get_json("https://ipwho.is/", buf, cap, nullptr)) return;
++    if (!out_name || out_cap == 0 || !is_valid_latlon(lat, lon)) return false;
++    out_name[0] = '\0';
++    char url[192];
++    snprintf(url, sizeof(url),
++             "https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=%.4f&lon=%.4f&zoom=14&accept-language=zh-TW",
++             lat, lon);
++    if (!http_get_json(url, buf, cap, nullptr)) return false;
+     cJSON *root = cJSON_Parse(buf);
+-    if (!root) return;
+-    cJSON *jsuc = cJSON_GetObjectItem(root, "success");
+-    if (cJSON_IsTrue(jsuc)) {
+-        cJSON *jlat = cJSON_GetObjectItem(root, "latitude");
+-        cJSON *jlon = cJSON_GetObjectItem(root, "longitude");
+-        cJSON *jcity = cJSON_GetObjectItem(root, "city");
+-        cJSON *jreg = cJSON_GetObjectItem(root, "region");
+-        if (cJSON_IsNumber(jlat) && cJSON_IsNumber(jlon) &&
+-            is_valid_latlon(jlat->valuedouble, jlon->valuedouble)) {
+-            s_lat = jlat->valuedouble;
+-            s_lon = jlon->valuedouble;
+-            const char *city_s = json_str(jcity);
+-            const char *reg_s = json_str(jreg);
+-            const char *zh = city_s ? map_en_city_to_zh(city_s) : nullptr;
+-            if (!zh && reg_s) zh = map_en_city_to_zh(reg_s);
+-            if (zh) {
+-                copy_utf8_safe_wx(s_city_name, sizeof(s_city_name), zh);
+-            } else if (city_s && city_s[0]) {
+-                copy_utf8_safe_wx(s_city_name, sizeof(s_city_name), city_s);
++    if (!root) return false;
++    cJSON *addr = cJSON_GetObjectItem(root, "address");
++    bool ok = false;
++    if (cJSON_IsObject(addr)) {
++        const char *dist = json_str(cJSON_GetObjectItem(addr, "city_district"));
++        if (!dist || !dist[0]) dist = json_str(cJSON_GetObjectItem(addr, "suburb"));
++        if (!dist || !dist[0]) dist = json_str(cJSON_GetObjectItem(addr, "town"));
++        if (!dist || !dist[0]) dist = json_str(cJSON_GetObjectItem(addr, "district"));
++        const char *city = json_str(cJSON_GetObjectItem(addr, "city"));
++        if (!city || !city[0]) city = json_str(cJSON_GetObjectItem(addr, "county"));
++        if (dist && dist[0]) {
++            if (city && city[0] && strstr(city, dist) == nullptr && strstr(dist, city) == nullptr) {
++                char merged[64];
++                /* Shorten e.g. 新北市板橋區 -> 新北板橋區 so header stays crisp */
++                if (strncmp(city, "新北市", 9) == 0) {
++                    snprintf(merged, sizeof(merged), "新北%s", dist);
++                } else if (strncmp(city, "臺北市", 9) == 0 || strncmp(city, "台北市", 9) == 0) {
++                    snprintf(merged, sizeof(merged), "台北%s", dist);
++                } else if (strncmp(city, "桃園市", 9) == 0) {
++                    snprintf(merged, sizeof(merged), "桃園%s", dist);
++                } else if (strncmp(city, "臺中市", 9) == 0 || strncmp(city, "台中市", 9) == 0) {
++                    snprintf(merged, sizeof(merged), "台中%s", dist);
++                } else if (strncmp(city, "臺南市", 9) == 0 || strncmp(city, "台南市", 9) == 0) {
++                    snprintf(merged, sizeof(merged), "台南%s", dist);
++                } else if (strncmp(city, "高雄市", 9) == 0) {
++                    snprintf(merged, sizeof(merged), "高雄%s", dist);
++                } else {
++                    snprintf(merged, sizeof(merged), "%s%s", city, dist);
++                }
++                copy_utf8_safe_wx(out_name, out_cap, merged);
++            } else {
++                copy_utf8_safe_wx(out_name, out_cap, dist);
+             }
+-            s_pending_save_loc.store(true);
++            ok = (out_name[0] != '\0');
++        } else if (city && city[0]) {
++            copy_utf8_safe_wx(out_name, out_cap, city);
++            ok = (out_name[0] != '\0');
+         }
+     }
+     cJSON_Delete(root);
++    return ok;
++}
++
++static void detect_ip_location(char *buf, size_t cap)
++{
++    double det_lat = 0.0, det_lon = 0.0;
++    bool got_coords = false;
++    char fallback_city[48] = {};
++
++    /* Tier 1: ipwho.is */
++    if (http_get_json("https://ipwho.is/", buf, cap, nullptr)) {
++        cJSON *root = cJSON_Parse(buf);
++        if (root) {
++            if (cJSON_IsTrue(cJSON_GetObjectItem(root, "success"))) {
++                cJSON *jlat = cJSON_GetObjectItem(root, "latitude");
++                cJSON *jlon = cJSON_GetObjectItem(root, "longitude");
++                const char *city_s = json_str(cJSON_GetObjectItem(root, "city"));
++                const char *reg_s = json_str(cJSON_GetObjectItem(root, "region"));
++                if (cJSON_IsNumber(jlat) && cJSON_IsNumber(jlon) &&
++                    is_valid_latlon(jlat->valuedouble, jlon->valuedouble)) {
++                    det_lat = jlat->valuedouble;
++                    det_lon = jlon->valuedouble;
++                    got_coords = true;
++                    const char *zh = city_s ? map_en_city_to_zh(city_s) : nullptr;
++                    if (!zh && reg_s) zh = map_en_city_to_zh(reg_s);
++                    copy_utf8_safe_wx(fallback_city, sizeof(fallback_city),
++                                      zh ? zh : ((city_s && city_s[0]) ? city_s : ""));
++                }
++            }
++            cJSON_Delete(root);
++        }
++    }
++
++    /* Tier 2 fallback: geojs.io */
++    if (!got_coords && http_get_json("https://get.geojs.io/v1/ip/geo.json", buf, cap, nullptr)) {
++        cJSON *root = cJSON_Parse(buf);
++        if (root) {
++            const char *slat = json_str(cJSON_GetObjectItem(root, "latitude"));
++            const char *slon = json_str(cJSON_GetObjectItem(root, "longitude"));
++            const char *city_s = json_str(cJSON_GetObjectItem(root, "city"));
++            const char *reg_s = json_str(cJSON_GetObjectItem(root, "region"));
++            if (slat && slon) {
++                char *e1 = nullptr, *e2 = nullptr;
++                double la = strtod(slat, &e1);
++                double lo = strtod(slon, &e2);
++                if (e1 != slat && e2 != slon && is_valid_latlon(la, lo)) {
++                    det_lat = la;
++                    det_lon = lo;
++                    got_coords = true;
++                    const char *zh = city_s ? map_en_city_to_zh(city_s) : nullptr;
++                    if (!zh && reg_s) zh = map_en_city_to_zh(reg_s);
++                    copy_utf8_safe_wx(fallback_city, sizeof(fallback_city),
++                                      zh ? zh : ((city_s && city_s[0]) ? city_s : ""));
++                }
++            }
++            cJSON_Delete(root);
++        }
++    }
++
++    if (!got_coords) return;
++
++    s_lat = det_lat;
++    s_lon = det_lon;
++    /* Tier 3: dynamic reverse geocoding to district/township level */
++    char precise_name[64] = {};
++    if (reverse_geocode_district(det_lat, det_lon, buf, cap, precise_name, sizeof(precise_name))) {
++        copy_utf8_safe_wx(s_city_name, sizeof(s_city_name), precise_name);
++    } else if (fallback_city[0]) {
++        copy_utf8_safe_wx(s_city_name, sizeof(s_city_name), fallback_city);
++    }
++    s_pending_save_loc.store(true);
+ }
+ 
+ static void weather_fetch_task(void *)
+--- a/components/muse/eink/muse_eink_ui.cpp
++++ b/components/muse/eink/muse_eink_ui.cpp
+@@ -834,10 +834,11 @@
+ static void draw_sticky_sun_moon_arc(Screen &screen, const Face &f)
+ {
+     auto &frame = screen.frame();
+-    const int cx = g_w / 2;
+-    const int arc_y = 622;
+-    const int rx = 112;
+-    const int ry = 36;
++    const bool land = (g_w > g_h);
++    const int cx = land ? (g_w / 4) : (g_w / 2);
++    const int arc_y = land ? 296 : 622;
++    const int rx = land ? 104 : 112;
++    const int ry = land ? 34 : 36;
+     Paint ink = Paint::solid(Color::Black);
+ 
+     /* Horizon baseline */

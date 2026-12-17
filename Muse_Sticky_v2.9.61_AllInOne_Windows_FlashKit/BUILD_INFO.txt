@@ -1,0 +1,11 @@
+Muse_Sticky v2.9.61 (79-Patch Compiled Binary)
+Embedded app version: 2.9.61+nogit (v2.9.61)
+Target: Seeed Studio reTerminal Sticky (ESP32-S3, 32MB Flash)
+Toolchain: ESP-IDF v6.0.3 (xtensa-esp-elf esp-15.2.0_20251204)
+App binary size: 3,739,648 bytes (0x391000), 49% of 0x700000 app partition free
+Applied patches: A30-A69 (40), B27-B65 (39)
+Highlights in v2.9.61:
+- A69: Added muse_voice_cancel_note() to abort active recording without sending audio; converted ha.op list output to ultra-compact CSV (i,k,n,o,p,K) to minimize LLM token overhead; added ha.op to main/guide.md (1,711 B / 2,048 B limit).
+- B65: Added prominent [取消] (ACTION_CANCEL_REC) and [送出] (ACTION_SEND_REC) dock buttons on the e-ink screen during MUSE_MODE_LISTENING.
+Note: Compiled without hardcoded CONFIG_GADGET_SDK_TOKEN (configure via console/menuconfig).
+Recommended flash baud rate: 921600 (optional 1500000 / 2000000).

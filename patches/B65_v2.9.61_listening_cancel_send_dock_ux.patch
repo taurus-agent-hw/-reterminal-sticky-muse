@@ -1,0 +1,50 @@
+--- a/components/muse/eink/muse_eink_ui.cpp
++++ b/components/muse/eink/muse_eink_ui.cpp
+@@ -596,7 +596,7 @@
+ 
+ /* ─── The face ──────────────────────────────────────────────────────────── */
+ 
+-enum : freeink::ui::ActionId { ACTION_MUSE = 1, ACTION_IMAGE, ACTION_CHAT, ACTION_TOOLBOX };
++enum : freeink::ui::ActionId { ACTION_MUSE = 1, ACTION_IMAGE, ACTION_CHAT, ACTION_TOOLBOX, ACTION_CANCEL_REC, ACTION_SEND_REC };
+ 
+ static void draw_mic(int cx, int top, int size)
+ {
+@@ -1152,6 +1152,21 @@
+         s_target->fill(Rect{28, (int16_t)(btn_y - 12), (int16_t)(g_w - 56), 1}, Paint::solid(Color::Black));
+         s_target->fill(Rect{(int16_t)(cx - 72), (int16_t)(btn_y + 4), 1, (int16_t)(btn_sz - 8)}, Paint::solid(Color::Black));
+         s_target->fill(Rect{(int16_t)(cx + 72), (int16_t)(btn_y + 4), 1, (int16_t)(btn_sz - 8)}, Paint::solid(Color::Black));
++        if (f.mode == MUSE_MODE_LISTENING) {
++            /* Intuitive cancel / send recording dock buttons to prevent accidental sends */
++            const int rw = 104;
++            Rect cancel_btn{(int16_t)(cx - 72 - 12 - rw), (int16_t)btn_y, (int16_t)rw, (int16_t)btn_sz};
++            s_target->stroke(cancel_btn, Paint::solid(Color::Black), 2, 8);
++            draw_text_centered(cancel_btn.x + rw / 2, cancel_btn.y + 15, FONT_M20, "取消", Color::Black);
++            frame.hit(Rect{(int16_t)(cancel_btn.x - 6), (int16_t)(cancel_btn.y - 6),
++                           (int16_t)(rw + 12), (int16_t)(btn_sz + 12)}, ACTION_CANCEL_REC);
++
++            Rect send_btn{(int16_t)(cx + 72 + 12), (int16_t)btn_y, (int16_t)rw, (int16_t)btn_sz};
++            s_target->fill(send_btn, Paint::solid(Color::Black));
++            draw_text_centered(send_btn.x + rw / 2, send_btn.y + 15, FONT_M20, "送出", Color::White);
++            frame.hit(Rect{(int16_t)(send_btn.x - 6), (int16_t)(send_btn.y - 6),
++                           (int16_t)(rw + 12), (int16_t)(btn_sz + 12)}, ACTION_SEND_REC);
++        } else {
+         Rect tb_btn{(int16_t)(cx - 148), (int16_t)btn_y, btn_sz, btn_sz};
+         {
+             const int tx = tb_btn.x + btn_sz / 2;
+@@ -1181,6 +1196,7 @@
+             s_target->fill(Rect{(int16_t)(kx - 9), (int16_t)(ky - 1), 13, 2}, Paint::solid(Color::Black));
+         }
+         frame.hit(Rect{(int16_t)(kb_btn.x - 6), (int16_t)(kb_btn.y - 6), (int16_t)(btn_sz + 12), (int16_t)(btn_sz + 12)}, ACTION_CHAT);
++        }
+     }
+ #endif
+ }
+@@ -2190,6 +2206,8 @@
+ #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
+     app.on(ACTION_CHAT, [](const ActionEvent &, void *) { taurus_chat_open(); });
+     app.on(ACTION_TOOLBOX, [](const ActionEvent &, void *) { toolbox_open(); });
++    app.on(ACTION_CANCEL_REC, [](const ActionEvent &, void *) { muse_voice_cancel_note(); });
++    app.on(ACTION_SEND_REC, [](const ActionEvent &, void *) { muse_voice_talk_pressed(); });
+     toolbox_check_pending_launch();
+ #endif
+     settings_setup(app);
