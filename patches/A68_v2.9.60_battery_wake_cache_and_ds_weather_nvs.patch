@@ -1,0 +1,92 @@
+--- a/components/muse/boards/sticky_env_rtc.c
++++ b/components/muse/boards/sticky_env_rtc.c
+@@ -388,12 +388,23 @@
+ void sticky_ds_weather_set(const char *summary)
+ {
+     s_ds_rtc.magic = DS_CLOCK_MAGIC;
++    nvs_handle_t nh = 0;
+     if (summary && summary[0]) {
+         s_ds_rtc.wx_valid = 1;
+         strlcpy(s_ds_rtc.wx_summary, summary, sizeof(s_ds_rtc.wx_summary));
++        if (nvs_open("sticky_wx", NVS_READWRITE, &nh) == ESP_OK) {
++            nvs_set_str(nh, "summary", s_ds_rtc.wx_summary);
++            nvs_commit(nh);
++            nvs_close(nh);
++        }
+     } else {
+         s_ds_rtc.wx_valid = 0;
+         s_ds_rtc.wx_summary[0] = '\0';
++        if (nvs_open("sticky_wx", NVS_READWRITE, &nh) == ESP_OK) {
++            nvs_erase_key(nh, "summary");
++            nvs_commit(nh);
++            nvs_close(nh);
++        }
+     }
+ }
+ 
+@@ -401,11 +412,24 @@
+ {
+     if (!out || cap == 0) return false;
+     out[0] = '\0';
+-    if (s_ds_rtc.magic != DS_CLOCK_MAGIC || !s_ds_rtc.wx_valid || !s_ds_rtc.wx_summary[0]) {
+-        return false;
++    if (s_ds_rtc.magic == DS_CLOCK_MAGIC && s_ds_rtc.wx_valid && s_ds_rtc.wx_summary[0]) {
++        strlcpy(out, s_ds_rtc.wx_summary, cap);
++        return true;
+     }
+-    strlcpy(out, s_ds_rtc.wx_summary, cap);
+-    return true;
++    /* Fallback to NVS Flash after cold boot, reset, or RTC magic mismatch */
++    nvs_handle_t nh = 0;
++    if (nvs_open("sticky_wx", NVS_READONLY, &nh) == ESP_OK) {
++        size_t len = sizeof(s_ds_rtc.wx_summary);
++        if (nvs_get_str(nh, "summary", s_ds_rtc.wx_summary, &len) == ESP_OK && s_ds_rtc.wx_summary[0]) {
++            nvs_close(nh);
++            s_ds_rtc.magic = DS_CLOCK_MAGIC;
++            s_ds_rtc.wx_valid = 1;
++            strlcpy(out, s_ds_rtc.wx_summary, cap);
++            return true;
++        }
++        nvs_close(nh);
++    }
++    return false;
+ }
+ 
+ static void wait_buttons_released(void)
+--- a/components/muse/eink/muse_eink_settings.cpp
++++ b/components/muse/eink/muse_eink_settings.cpp
+@@ -1149,20 +1149,21 @@
+ static void tick_battery(void)
+ {
+     int64_t now = esp_timer_get_time();
+-    if (s_batt_shown_us && now - s_batt_shown_us < 30000000) return;   /* e-paper: every 30 s */
++    muse_power_t p = muse_state_power();
++    int64_t interval_us = (p.battery_pct < 0) ? 2000000 : 30000000;   /* retry every 2 s if gauge not ready */
++    if (s_batt_shown_us && now - s_batt_shown_us < interval_us) return;
+     s_batt_shown_us = now;
+     muse_battery_t b;
+     muse_battery_read(&b);
+-    muse_power_t p = muse_state_power();
+     char buf[96], t[24];
+     int h = (int)(b.secs / 3600), m = (int)(b.secs / 60 % 60);
+     if (h) snprintf(t, sizeof(t), "%d h %d min", h, m);
+     else snprintf(t, sizeof(t), "%d min", m);
+-    if (!b.started) strlcpy(buf, p.battery_pct < 0 ? "No battery" : "Unplug USB to start measuring.", sizeof(buf));
++    if (!b.started) strlcpy(buf, p.battery_pct < 0 ? "Reading battery..." : "Unplug USB to start measuring.", sizeof(buf));
+     else snprintf(buf, sizeof(buf), b.running ? "On battery for %s" : "Last run: %s on battery", t);
+     bool layout_changed = SET_NOTE(s_batt_status, buf);
+ 
+-    if (p.battery_pct < 0) strlcpy(buf, "None", sizeof(buf));
++    if (p.battery_pct < 0) strlcpy(buf, "讀取中...", sizeof(buf));
+     else if (p.battery_mv)
+         snprintf(buf, sizeof(buf), "%s%d%%  %d.%02d V", p.charging ? LV_SYMBOL_CHARGE " " : "", p.battery_pct,
+                  p.battery_mv / 1000, p.battery_mv % 1000 / 10);
+@@ -1404,7 +1405,7 @@
+     note(c, s_batt_status);
+     info_row(c, "Battery", s_batt_level);
+ #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
+-    info_row(c, "智慧養護狀態", muse_eink_battery_care_label());
++    info_row(c, "智慧養護狀態", (muse_state_power().battery_pct < 0) ? "電量計讀取中" : muse_eink_battery_care_label());
+ #endif
+     info_row(c, "Used", s_batt_drain);
+     info_row(c, "A full charge", s_batt_full);
