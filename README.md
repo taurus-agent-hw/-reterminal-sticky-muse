@@ -40,6 +40,14 @@
 
 ## 介面預覽
 
+### 實機展示（Seeed reTerminal Sticky 3.97" 四灰階電子紙）
+
+<p align="center">
+  <img src="assets/Muse_Sticky_Real_Device_Showcase.jpg" alt="Muse Sticky v2.9.61 實機展示" width="360">
+</p>
+
+### 模擬器功能總覽
+
 | 對話與閱讀介面 | 系統狀態與設定 | 直向／橫向輸入法 | 益智遊戲與雙系統 |
 | :---: | :---: | :---: | :---: |
 | ![UI Preview](assets/Taurus_Muse_v21_Upgraded_UI_Preview.png) | ![System Screens](assets/Taurus_Muse_System_Screens_Sim.png) | ![Keyboard Sim](assets/Taurus_Muse_UI_Sim_Portrait_Landscape.png) | ![Games DualBoot](assets/Taurus_Muse_v22_Games_DualBoot_Preview.png) |
