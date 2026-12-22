@@ -1,5 +1,6 @@
 .sensecraft/
 *.env
 muse.env
+.sdk-token
 build/
 managed_components/

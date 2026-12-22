@@ -1,0 +1,78 @@
+--- a/components/muse/eink/muse_eink_stocks.cpp
++++ b/components/muse/eink/muse_eink_stocks.cpp
+@@ -531,9 +531,14 @@
+ static void fetch_worker_task(void *)
+ {
+     constexpr size_t kBufCap = 32768;
++    constexpr size_t kFallbackCap = 16384;
++    size_t alloc_cap = kBufCap;
+     char *buf = static_cast<char *>(heap_caps_malloc(kBufCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+-    if (!buf) buf = static_cast<char *>(malloc(16384));
+-    const size_t cap = buf ? kBufCap : 0;
++    if (!buf) {
++        buf = static_cast<char *>(malloc(kFallbackCap));
++        alloc_cap = buf ? kFallbackCap : 0;
++    }
++    const size_t cap = alloc_cap;
+ 
+     while (true) {
+         if (!s_open.load() || !s_fetch_req.exchange(false)) {
+@@ -573,6 +578,7 @@
+             xSemaphoreTake(s_mtx, portMAX_DELAY);
+             work = s_slots[base + i];
+             xSemaphoreGive(s_mtx);
++            if (!work.symbol[0]) continue;
+ 
+             bool ok = fetch_yahoo_once(work.symbol, work, buf, cap);
+             if (!ok) {
+@@ -978,7 +984,7 @@
+ 
+     /* Detail view touch handling */
+     if (s_detail_slot >= 0) {
+-        if (y <= kHeaderH && x <= 110) {
++        if (toolbox_kbd::hit_header_back(x, y, kHeaderH)) {
+             s_detail_slot = -1;
+             request_draw();
+             return true;
+@@ -1003,7 +1009,7 @@
+         return true;
+     }
+ 
+-    if (y <= kHeaderH && x <= 110) {
++    if (toolbox_kbd::hit_header_back(x, y, kHeaderH)) {
+         stocks_close();
+         return true;
+     }
+--- a/components/muse/eink/muse_eink_weather.cpp
++++ b/components/muse/eink/muse_eink_weather.cpp
+@@ -718,7 +718,7 @@
+     if (!down || is_move) return true;
+     const int W = g_w;
+     if (y <= kHeaderH) {
+-        if (x <= 96) {
++        if (toolbox_kbd::hit_header_back(x, y, kHeaderH)) {
+             weather_close();
+             return true;
+         }
+--- a/components/muse/eink/muse_eink_notes.cpp
++++ b/components/muse/eink/muse_eink_notes.cpp
+@@ -329,7 +329,7 @@
+ 
+     /* Header taps */
+     if (y <= kHeaderH) {
+-        if (x <= 100) {
++        if (toolbox_kbd::hit_header_back(x, y, kHeaderH)) {
+             notes_close();
+             return true;
+         }
+--- a/components/muse/eink/muse_eink_pomodoro.cpp
++++ b/components/muse/eink/muse_eink_pomodoro.cpp
+@@ -208,7 +208,7 @@
+     }
+     if (!down || is_move) return true;
+     const int W = g_w;
+-    if (y <= kHeaderH && x <= 128) {
++    if (toolbox_kbd::hit_header_back(x, y, kHeaderH)) {
+         pomodoro_close();
+         return true;
+     }
