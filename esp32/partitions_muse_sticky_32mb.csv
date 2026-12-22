@@ -1,0 +1,19 @@
+# Seeed reTerminal Sticky 32 MB Unified Dual-Boot Partition Table (offset 0x8000)
+# ALL executable App partitions (ota_0, ota_1) strictly < 16 MB (0x1000000)
+# to avoid 2nd-stage Bootloader 24-bit address wraparound on Winbond W25Q256JV (DIO).
+# v2.9.42: Clean 2-OS layout: ota_0 (8 MB Muse @ 0x20000) + ota_1 (7 MB CrossPlay @ 0x820000).
+# Shared "storage" (8 MB @ 0x1800000) holds Zhuyin Dict, McBopomofo IME v2 Dict,
+# CJK Font Mirror, Sleep Art, E-Book Hot Cache & NVS Vault for BOTH ota_0 and ota_1.
+# Name,    Type, SubType, Offset,     Size,     Flags
+nvs,       data, nvs,     0x9000,     0xC000,
+otadata,   data, ota,     0x15000,    0x2000,
+phy_init,  data, phy,     0x17000,    0x1000,
+ota_0,     app,  ota_0,   0x20000,    8M,
+ota_1,     app,  ota_1,   0x820000,   7M,
+prod_data, data, 0x40,    0xF20000,   0x1000,
+prod_bak,  data, 0x41,    0xF21000,   0x1000,
+chat_hist, data, 0x4E,    0xF30000,   0x20000,
+apps,      data, littlefs,0x1000000,  2M,
+files,     data, littlefs,0x1200000,  4M,
+mg_queue,  data, 0x4D,    0x1600000,  0x1D0000,
+storage,   data, littlefs,0x1800000,  8M,
