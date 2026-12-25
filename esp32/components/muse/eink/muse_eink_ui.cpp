@@ -67,6 +67,7 @@ extern "C" bool muse_eink_taurus_consume_push_open(void);
 #include "muse_eink_games.h"
 #include "muse_eink_stocks.h"
 #include "muse_eink_ha.h"
+#include "muse_eink_tuner.h"
 #include "muse_eink_toolbox.h"
 #include "muse_eink_weather.h"
 #include "muse_eink_notes.h"
@@ -440,7 +441,7 @@ int draw_wrapped(int x, int y, int w, FontId font, const char *text, int max_lin
     return lines;
 }
 
-static void dot(int cx, int cy, int r, Paint paint)
+[[maybe_unused]] static void dot(int cx, int cy, int r, Paint paint)
 {
     s_target->fill(Rect{(int16_t)(cx - r), (int16_t)(cy - r), (int16_t)(2 * r), (int16_t)(2 * r)}, paint, (uint8_t)r);
 }
@@ -1656,6 +1657,9 @@ static void root_screen(Screen &screen, void *)
     } else if (ha_is_open()) {
         s_mic_visible = false;
         ha_screen(screen);
+    } else if (tuner_is_open()) {
+        s_mic_visible = false;
+        tuner_screen(screen);
     } else if (weather_is_open()) {
         s_mic_visible = false;
         weather_screen(screen);
@@ -1738,6 +1742,7 @@ static void present(void)
 
 static bool s_pull_menu = false;
 static bool s_pull_sleep_sub = false;
+static int s_sleep_override = -1;  /* -1=Settings default, 0=Clock, 1=Calendar, 2=PhotoFrame, 3=Photo */
 
 static bool load_saved_landscape(void)
 {
@@ -2052,6 +2057,10 @@ static void handle_touch(void)
             ha_touch(e.x, e.y, e.down, e.is_move, e.time_us);
             continue;
         }
+        if (tuner_is_open()) {
+            tuner_touch(e.x, e.y, e.down, e.is_move, e.time_us);
+            continue;
+        }
         if (weather_is_open()) {
             weather_touch(e.x, e.y, e.down, e.is_move, e.time_us);
             continue;
@@ -2124,17 +2133,28 @@ static void handle_touch(void)
                 for (int i = 0; i < 4; ++i) {
                     const Rect ir = pull_menu_item_rect(box, i, true);
                     if (down_x >= ir.x && down_x <= ir.x + ir.width && down_y >= ir.y && down_y <= ir.y + ir.height) {
-                        if (i == 0) { s_pull_menu = false; s_pull_sleep_sub = false; muse_state_set_asleep(true); }
-                        else if (i == 1) { s_pull_menu = false; s_pull_sleep_sub = false; calendar_open(); }
-                        else if (i == 2) {
+                        if (i == 0) {
+                            /* Zzz 休眠: always enter pure sleep using Settings default style */
+                            s_pull_menu = false; s_pull_sleep_sub = false;
+                            s_sleep_override = -1;
+                            muse_state_set_asleep(true);
+                        } else if (i == 1) {
+                            /* 行事曆: deep-sleep desk calendar, NOT the Toolbox interactive calendar */
+                            s_pull_menu = false; s_pull_sleep_sub = false;
+                            s_sleep_override = 1;
+                            muse_state_set_asleep(true);
+                        } else if (i == 2) {
+                            /* 圖檔模式: enter sleep with saved photo / frame clock if available */
                             s_pull_menu = false; s_pull_sleep_sub = false;
                             if (sticky_push_has_wallpaper()) {
-                                muse_eink_show_saved_g4("/storage/sleep_art/sleep_art.g4");
+                                s_sleep_override = 2;
+                                muse_state_set_asleep(true);
                             } else {
-                                taurus_chat_open_reader();
+                                ESP_LOGI(TAG, "sleep photo mode requested but no sleep_art.g4 saved");
                             }
+                        } else {
+                            s_pull_sleep_sub = false;
                         }
-                        else { s_pull_sleep_sub = false; }
                         request_draw();
                         break;
                     }
@@ -2190,7 +2210,7 @@ static void handle_touch(void)
 static void ui_task(void *arg)
 {
     (void)arg;
-    const TickType_t frame = pdMS_TO_TICKS(muse_board->frame_ms > 0 ? muse_board->frame_ms : 1000);
+    [[maybe_unused]] const TickType_t frame = pdMS_TO_TICKS(muse_board->frame_ms > 0 ? muse_board->frame_ms : 1000);
     TickType_t next_frame = xTaskGetTickCount();
     float next_settings_tick = 0;
     for (;;) {
@@ -2226,7 +2246,7 @@ static void ui_task(void *arg)
         static bool s_pause_charge_for_ds = false;
 #endif
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
-        const bool sticky_app_open = toolbox_is_open() || games_is_open() || stocks_is_open() || ha_is_open() ||
+        const bool sticky_app_open = toolbox_is_open() || games_is_open() || stocks_is_open() || ha_is_open() || tuner_is_open() ||
                                      weather_is_open() || notes_is_open() || pomodoro_is_open() || calendar_is_open() ||
                                      taurus_chat_is_open();
         if (pomodoro_is_open() && pomodoro_is_running()) {
@@ -2247,6 +2267,11 @@ static void ui_task(void *arg)
             read_face(now);
             s_standby_last_min = s_face.clock_snap.valid ? (int)s_face.clock_snap.min : -1;
             s_drawn = s_face;
+            const int eff_ds_style = (s_sleep_override >= 0) ? s_sleep_override : (int)sticky_get_ds_style();
+            if ((eff_ds_style == 2 || eff_ds_style == 3) && sticky_push_has_wallpaper()) {
+                muse_eink_show_saved_g4("/storage/sleep_art/sleep_art.g4");
+                continue;
+            }
             if (s_image_shown || taurus_chat_has_active_push()) {
                 ESP_LOGI(TAG, "redraw: suppressed on sleep entry (img=%d push=%d)",
                          (int)s_image_shown.load(), (int)taurus_chat_has_active_push());
@@ -2264,6 +2289,7 @@ static void ui_task(void *arg)
             sticky_touch_power_resume(); /* Shared GT911 rail-on + INT/RST reset + 250ms settle + I2C probe */
             s_face.ds_sleeping_banner = false;
             s_standby_since_us = 0;
+            s_sleep_override = -1;
             if (s_image_shown || taurus_chat_has_active_push()) {
                 ESP_LOGI(TAG, "redraw: suppressed on wake (img=%d push=%d)",
                          (int)s_image_shown.load(), (int)taurus_chat_has_active_push());
@@ -2463,7 +2489,7 @@ static void ui_task(void *arg)
         }
         if (muse_eink_taurus_flush_pending() &&
             !s_settings && !s_image_shown && !taurus_chat_is_open() &&
-            !toolbox_is_open() && !games_is_open() && !stocks_is_open() && !ha_is_open() &&
+            !toolbox_is_open() && !games_is_open() && !stocks_is_open() && !ha_is_open() && !tuner_is_open() &&
             !weather_is_open() && !notes_is_open() && !pomodoro_is_open() &&
             !calendar_is_open()) {
             taurus_chat_open_reader();
@@ -2478,6 +2504,7 @@ static void ui_task(void *arg)
         if (games_is_open() && games_tick()) s_draw_now = true;
         if (stocks_is_open() && stocks_tick()) s_draw_now = true;
         if (ha_is_open() && ha_tick()) s_draw_now = true;
+        if (tuner_is_open() && tuner_tick()) s_draw_now = true;
         if (weather_is_open() && weather_tick()) s_draw_now = true;
         if (notes_is_open() && notes_tick()) s_draw_now = true;
         if (pomodoro_is_open() && pomodoro_tick()) s_draw_now = true;
@@ -2507,7 +2534,7 @@ static void ui_task(void *arg)
 #endif
             if (!s_settings && !s_image_shown
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
-                && !taurus_chat_is_open() && !toolbox_is_open() && !games_is_open() && !stocks_is_open() && !ha_is_open() && !weather_is_open() && !notes_is_open() && !pomodoro_is_open() && !calendar_is_open()
+                && !taurus_chat_is_open() && !toolbox_is_open() && !games_is_open() && !stocks_is_open() && !ha_is_open() && !tuner_is_open() && !weather_is_open() && !notes_is_open() && !pomodoro_is_open() && !calendar_is_open()
 #endif
                ) {
                 float mode_t;
@@ -3090,7 +3117,7 @@ const char *sticky_sleep_block_reason(void)
     if (muse_settings_sleep_s() == 0) return "待機設為永不";
     if (sticky_get_ds_mode() == 1) return "深眠模式已停用";
     if (taurus_chat_has_active_push()) return "推播卡開啟中";
-    if (s_settings || toolbox_is_open() || games_is_open() || stocks_is_open() || ha_is_open() ||
+    if (s_settings || toolbox_is_open() || games_is_open() || stocks_is_open() || ha_is_open() || tuner_is_open() ||
         weather_is_open() || notes_is_open() || pomodoro_is_open() || calendar_is_open() ||
         taurus_chat_is_open()) {
         return "工具頁開啟中";
@@ -3156,6 +3183,7 @@ extern "C" bool muse_menu_is_open(void)
 
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
 RTC_DATA_ATTR static uint32_t s_ds_push_elapsed_min = 0;
+RTC_DATA_ATTR static uint32_t s_ds_refresh_fail_count = 0;
 
 extern "C" bool muse_eink_sticky_ds_clock_boot_check(void)
 {
@@ -3238,7 +3266,7 @@ extern "C" bool muse_eink_sticky_ds_clock_boot_check(void)
     bool per_min = (sticky_get_ds_clock_cadence() == 1);
     bool is_night = (curr.valid && (curr.hour >= 23 || curr.hour < 7));
     bool time_changed = !prev.valid || !curr.valid ||
-                        (!is_night && (curr.hour != prev.hour || curr.mday != prev.mday || (per_min && curr.min != prev.min)));
+                        (curr.hour != prev.hour || curr.mday != prev.mday || (!is_night && per_min && curr.min != prev.min));
     bool temp_changed = (!is_night && curr.temp_x10 != INT16_MIN && prev.temp_x10 != INT16_MIN)
                             ? (abs((int)curr.temp_x10 - (int)prev.temp_x10) >= 10) : false;
     bool batt_changed = (!is_night && curr.batt_pct >= 0 && prev.batt_pct >= 0)
@@ -3247,11 +3275,16 @@ extern "C" bool muse_eink_sticky_ds_clock_boot_check(void)
         sticky_enter_deep_sleep_clock(off_min, is_24h, false, &prev, ticks, cur_sec);
     }
 
-    /* Initialize display + fonts minimally (no Wi-Fi, no BLE, no audio) */
+    /* Initialize display + fonts minimally (no Wi-Fi, no BLE, no audio).
+     * Allow 20 ms for E-ink power rail settle after releasing deep-sleep holds. */
+    vTaskDelay(pdMS_TO_TICKS(20));
     s_display.begin();
     uint8_t *fb = s_display.getFrameBuffer();
     if (!fb) {
-        sticky_enter_deep_sleep_clock(off_min, is_24h, false, &curr, ticks, cur_sec);
+        s_ds_refresh_fail_count++;
+        ESP_LOGW(TAG, "ds_clock: getFrameBuffer NULL (fail=%lu); keeping prev snapshot to retry",
+                 (unsigned long)s_ds_refresh_fail_count);
+        sticky_enter_deep_sleep_clock(off_min, is_24h, false, &prev, ticks, cur_sec);
     }
     static freeink::ui::DisplayTarget ds_target(fb, s_display.getDisplayWidth(),
                                                 s_display.getDisplayHeight(), s_display.getDisplayWidthBytes());
@@ -3259,8 +3292,11 @@ extern "C" bool muse_eink_sticky_ds_clock_boot_check(void)
     g_w = ds_target.logicalWidth();
     g_h = ds_target.logicalHeight();
     if (!fonts_init(ds_target)) {
+        s_ds_refresh_fail_count++;
+        ESP_LOGW(TAG, "ds_clock: fonts_init failed (fail=%lu); keeping prev snapshot to retry",
+                 (unsigned long)s_ds_refresh_fail_count);
         s_display.deepSleep();
-        sticky_enter_deep_sleep_clock(off_min, is_24h, false, &curr, ticks, cur_sec);
+        sticky_enter_deep_sleep_clock(off_min, is_24h, false, &prev, ticks, cur_sec);
     }
 
     /* Render Roman numerals (hourly mode) or HH:MM (per-minute desk clock mode) */
@@ -3270,6 +3306,7 @@ extern "C" bool muse_eink_sticky_ds_clock_boot_check(void)
     calendar_draw_sleep_body(cal_y, cal_m, cal_d, cal_wd, curr.batt_pct, curr.temp_x10, curr.rh_x10);
     s_display.setCustomLUT(use_partial);
     s_display.displayBuffer(use_partial ? EInkDisplay::FAST_REFRESH : EInkDisplay::FULL_REFRESH, true);
+    s_ds_refresh_fail_count = 0;
     ticks = use_partial ? (uint16_t)(ticks + 1) : 0;
 
     s_display.deepSleep();
@@ -3393,6 +3430,7 @@ extern "C" void muse_eink_clear_to_home(void)
     if (games_is_open()) games_close();
     if (stocks_is_open()) stocks_close();
     if (ha_is_open()) ha_close();
+    if (tuner_is_open()) tuner_close();
     if (weather_is_open()) weather_close();
     if (notes_is_open()) notes_close();
     if (pomodoro_is_open()) pomodoro_close();

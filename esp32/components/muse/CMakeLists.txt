@@ -96,7 +96,7 @@ if(CONFIG_MUSE_ENABLED)
             list(APPEND srcs "eink/muse_eink_taurus_chat.cpp"
             "eink/muse_eink_games.cpp"
             "eink/muse_eink_stocks.cpp" "eink/muse_eink_ha.cpp" "eink/muse_eink_toolbox.cpp" "eink/muse_eink_weather.cpp" "eink/muse_eink_notes.cpp" "eink/muse_eink_pomodoro.cpp"
-        "eink/muse_eink_calendar.cpp"
+        "eink/muse_eink_calendar.cpp" "eink/muse_eink_tuner.cpp"
             "eink/muse_sticky_push.cpp")
             if(NOT CONFIG_MUSE_EXTERNAL_STORAGE_ASSETS)
                 list(APPEND embed "eink/taurus/sticky_zhuyin_dict.bin")

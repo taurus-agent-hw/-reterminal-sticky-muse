@@ -364,7 +364,7 @@ static void parse_entity_state(int idx, const char *json_str, size_t len, HaSlot
             if (cJSON_IsBool(jo)) slot.extra_flg = cJSON_IsTrue(jo);
             const cJSON *jpm = cJSON_GetObjectItem(attr, "preset_mode");
             if (cJSON_IsString(jpm) && jpm->valuestring) {
-                snprintf(slot.preset, sizeof(slot.preset), "%s", jpm->valuestring);
+                copy_utf8_trunc(slot.preset, sizeof(slot.preset), jpm->valuestring);
             }
             const cJSON *jpms = cJSON_GetObjectItem(attr, "preset_modes");
             if (cJSON_IsArray(jpms)) {
@@ -398,7 +398,7 @@ static void parse_entity_state(int idx, const char *json_str, size_t len, HaSlot
             if (cJSON_IsBool(jm)) slot.extra_flg = cJSON_IsTrue(jm);
             const cJSON *jt = cJSON_GetObjectItem(attr, "media_title");
             if (cJSON_IsString(jt) && jt->valuestring && strcmp(jt->valuestring, "None") != 0) {
-                snprintf(slot.media_title, sizeof(slot.media_title), "%s", jt->valuestring);
+                copy_utf8_trunc(slot.media_title, sizeof(slot.media_title), jt->valuestring);
             } else {
                 slot.media_title[0] = '\0';
             }
@@ -489,7 +489,7 @@ static void fetch_camera_proxy(const char *base_url, const char *token, int slot
             if (s_rt) {
                 if (clear_buf || s_rt->cam_slot != slot_idx) clear_cam_buf_locked(s_rt);
                 s_rt->cam_slot = slot_idx;
-                snprintf(s_rt->cam_msg, sizeof(s_rt->cam_msg), "%s", msg);
+                copy_utf8_trunc(s_rt->cam_msg, sizeof(s_rt->cam_msg), msg);
             }
             xSemaphoreGive(s_mtx);
         }
@@ -497,7 +497,11 @@ static void fetch_camera_proxy(const char *base_url, const char *token, int slot
     };
 
     char auth[280];
-    snprintf(auth, sizeof(auth), "Bearer %s", token);
+    int alen = snprintf(auth, sizeof(auth), "Bearer %s", token);
+    if (alen < 0 || static_cast<size_t>(alen) >= sizeof(auth)) {
+        set_msg("Token 長度超限", true);
+        return;
+    }
 
     esp_http_client_config_t cfg = {};
     cfg.url = url;

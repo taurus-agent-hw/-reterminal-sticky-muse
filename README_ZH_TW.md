@@ -1,33 +1,38 @@
-# Muse_Sticky (v2.9.94) — reTerminal Sticky 單板精簡韌體
+# Muse_Sticky (v2.9.103) — reTerminal Sticky 單板精簡韌體
 
 [![CodeCraft Hub](https://img.shields.io/badge/CodeCraft%20Hub-Muse__Sticky-blue)](https://codecraft.seeed.cc/hub/view-application/14295-muse_sticky)
 [![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20A%20Coffee-taurus.lhw-FFDD00?style=flat&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/taurus.lhw)
-[![Release](https://img.shields.io/badge/Release-v2.9.94-green)](https://github.com/taurus-agent-hw/-reterminal-sticky-muse/releases/tag/v2.9.94)
+[![Release](https://img.shields.io/badge/Release-v2.9.103-green)](https://github.com/taurus-agent-hw/-reterminal-sticky-muse/releases/tag/v2.9.103)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
 
 專為 **Seeed Studio reTerminal Sticky**（ESP32-S3、32 MB Flash DIO 80 MHz、8 MB Octal PSRAM、3.97" 800×480 SSD1677 電子紙、GT911 觸控、PCF8563 RTC、SHT40、BQ27220）調校的單板極簡、安全強化版 **Muse Gadget SDK** 韌體。
 
-> **English README**：Please refer to [README.md](README.md)｜**發布說明**：[RELEASE_NOTES_v2.9.94.md](RELEASE_NOTES_v2.9.94.md)
+> **English README**：Please refer to [README.md](README.md)｜**發布說明**：[RELEASE_NOTES_v2.9.103.md](RELEASE_NOTES_v2.9.103.md)
 >
-> **先前公開 GitHub 基準版本**：[`taurus-agent-hw/-reterminal-sticky-muse`](https://github.com/taurus-agent-hw/-reterminal-sticky-muse)（`v2.9.61`，79-Patch）。
+> **先前公開 GitHub 基準版本**：[`taurus-agent-hw/-reterminal-sticky-muse`](https://github.com/taurus-agent-hw/-reterminal-sticky-muse)（`v2.9.94`）。
 >
-> **⚠️ 禁刷警示**：**`v2.9.77`** 與 **`v2.9.83`** 已知有 OOM 問題，請勿刷寫。
+> **⚠️ 禁刷警示**：**`v2.9.77`**、**`v2.9.83`** 以及誤標 `v2.9.42base` 之建置包（`pdca348`/`pdca366`/`pdca369`）請勿刷寫。
 
-## v2.9.94 核心更新
+## v2.9.103 核心更新
 
-- **編譯與記憶體閘門**：使用 **ESP-IDF v6.0.3**（`xtensa-esp-elf/esp-15.2.0_20251204`）完整實編。`muse-gadget.bin` 為 **`3,805,184 B`（`0x3a1000`）**，`0x700000` 分區剩餘 **`48%`（`0x35f000`）**，較 `v2.9.93`（`0x3c1000` / 46%）**縮減 128 KB**；記憶體閘門 **PASS**（`flash_mode=DIO`、`IRAM_seg4=93,700 B`、`DRAM_seg1=0x3fc9ba00`）。
-- **單板極簡瘦身（-40.3%）**：已刪除 211 個過時／非 Sticky 檔案（`34.41 MB → 20.55 MB`），並再移除 6 個零引用之非 Sticky 分區表與設定檔（`partitions_c3_oled_042.csv`、`partitions_cyd_4mb.csv`、`partitions_mosaico_vibe2.csv`、`partitions_opengnd_sku01.csv`、`partitions_waveshare_c6_lcd_147.csv`、`sdkconfig.defaults.esp32c61`）。**字型僅保留中英字型**（CJK 16 / HD 16 / HD 22 + Latin），並保留 `esp32/components/muse_apps/` 供未來擴充。
-- **不安全 C API 歸零**：`main/` 與 `components/muse/` 內所有 `strcpy`、`strcat`、`sprintf`、`atoi` 全數替換為安全有界函式（`strlcpy`、`snprintf`、`strtol`、`strtoul`），實測為 **0/0/0/0/0**（唯一正規式命中之 `gets(` 為 `muse_app_view.h:36` 註解文字）。
-- **省電與 UI 回歸確認**：已納入 `pdca317`（`CONFIG_BT_CTRL_MODEM_SLEEP=y`、`MODE_1`、`CONFIG_ESP_WIFI_SLP_IRAM_OPT=n`）、`pdca312` 同心弧形 Wi-Fi 圖示（`draw_wifi_badge`）與 `pdca315` 雙省電設定（`每小時(極致省電)`、`靜默聯網(無觸控)`）。
-- **`dev_signing_key.pem` 安全說明**：經核實為上游公開共用開發測試金鑰（`sdkconfig.defaults` 標註 `SHARED DEV KEY checked into the repo`），保留供編譯驗證；`.gitignore` 已補上 `*.env`、`muse.env` 與 `.sdk-token`。
+- **編譯與實機驗證**：使用 **ESP-IDF v6.0.3**（`Dec 25 2026 08:59:56`）編譯，`muse-gadget.bin` 為 **`4,001,792 B`（`0x3d1000`）**、`IRAM=101,376 B`、`DRAM=40,384 B`（`DIO 80 MHz 32MB`）。已完成 **`3D8250`** 與 **`192288`** 雙機實測（`tunnel_up`、`hatch.state: "Connected"`、`link.state: "Online"`、`hb min=48–57 KB`、穩態 DMA `95–96 KB`）。
+- **燒錄偏移安全**：`flash_manifest.json` 固定 `ota_data_initial.bin` 為 **`0x15000`**（切勿誤用 `0xd000`，會覆寫 NVS）。
+- **動態自選股清單 v2（`v2.9.102–v2.9.103`）**：最多 20 檔動態管理（`add/remove/clear/replace`、`tab/order/visible/note`、每頁 4 檔分頁、移除舊相容層）。
+- **注音輸入法 `B227–B233` 同步**：更新 `sticky_keyboard.h`、`taurus_phrase_dict.h`、`taurus_viterbi_ime.h`（排序二分搜尋 `kAssoc2Sorted`、擴充 AI／維運／硬體詞庫、快速路徑與狀態保護，並保留 Muse 擴充）。
+- **工具箱與音樂功能（`v2.9.96–v2.9.101`）**：新增 `muse_eink_tuner.{cpp,h}`（16 kHz PDM 麥克風 YIN 吉他調音器、60 和弦、節拍器）、`muse_eink_ha_core.h`、`muse_eink_reader_core.h`、`muse_guitar_core.h`、`muse_frame_cache.h`、`muse_photo_clock_core.h`，以及 UTF-8／Stocks 16 KB 回退修訂。
+- **`link.register` 容量提醒**：目前 payload 為 **`6,326 / 8,192 B`**（77.2%，剩餘 `1,866 B`），後續擴充工具 schema 時請留意勿超過 `8,192 B`。
 
-## 版本演進摘要（`v2.9.61` → `v2.9.94`）
+## 版本演進摘要（`v2.9.61` → `v2.9.103`）
 
-自先前公開 GitHub 版本（`v2.9.61`，79-Patch）以來之重要功能與架構修訂摘錄：
+自先前公開 GitHub 版本（`v2.9.94` / `v2.9.61`）以來之重要功能與架構修訂摘錄：
 
 | 版本區間 | 功能與架構修訂重點 |
 | --- | --- |
-| **v2.9.94** *(最新推薦)* | 單板瘦身 -40.3%（移除 217 個過時／非 Sticky 檔案）、不安全 C API 歸零（0/0/0/0/0）、納入 `pdca317` BT 省電／`pdca312` 同心弧形 Wi-Fi 圖示／`pdca315` 雙省電模式；韌體再縮減 128 KB（`0x3a1000`，剩餘 48%）。 |
+| **v2.9.103** *(最新推薦)* | 納入 `flash_manifest.json`、動態自選股清單 v2、注音 IME `B233`、工具箱共用核心標頭，並完成雙機（`3D8250` & `192288`）驗證。 |
+| **v2.9.102** | 動態自選股清單 v2（最多 20 檔、`add/remove/clear/replace`、`tab/order/visible/note`、每頁 4 檔分頁、零舊相容層）。 |
+| **v2.9.96 – v2.9.101** | 即時 16 kHz PDM 麥克風 YIN 吉他調音器、60 和弦、節拍器、睡眠風格設定、`TB03–TB08` 工具箱重構、IME `B227–B232`，並修正 `esp_app_desc_t` 與 `0x15000` 燒錄偏移。 |
+| **v2.9.95 (`v2994base`)** | 改由真正 `v2.9.94` ReleaseReady 基底重編（`pdca373–pdca378`），取代誤用 `v2.9.42base` 之 `pdca369`。 |
+| **v2.9.94** *(先前 GitHub 發布版)* | 單板瘦身 -40.3%（移除 217 個過時／非 Sticky 檔案）、不安全 C API 歸零（0/0/0/0/0）、納入 `pdca317` BT 省電／`pdca312` 同心弧形 Wi-Fi 圖示／`pdca315` 雙省電模式；韌體再縮減 128 KB（`0x3a1000`，剩餘 48%）。 |
 | **v2.9.91 – v2.9.93** | 同心弧形 Wi-Fi 圖示（`draw_wifi_badge`）、雙模式深眠時鐘與靜默聯網省電修正、`每小時(極致省電)` 設定與 PDCA #306–#315 穩定性整併。 |
 | **v2.9.88 – v2.9.90** | 還原 A96 新版行事曆 UI（`v2.9.90`）、動態色溫條與 Camera 預覽、序列埠 8 格介面、移除舊相框分支（`v2.9.88`）。 |
 | **v2.9.84 – v2.9.87** | 修復關鍵 OOM 崩潰迴圈（`v2.9.84`）、P0 穩定性與 P1 HA 通用化（`v2.9.85`）、NVS key／番茄鐘與股市 Mutex／離線繪製修正（`v2.9.86`）、HA 2×2 兩頁 8 槽位可配置版面與動態 `input_select`／風扇 `preset_modes`／`media_stop` 獨立按鈕（`v2.9.87`）。 |
@@ -54,7 +59,7 @@
 
 ## 燒錄方式（預設 `921600` baud）
 
-請至 [Releases (`v2.9.94`)](https://github.com/taurus-agent-hw/-reterminal-sticky-muse/releases/tag/v2.9.94) 下載 `muse-gadget-v2.9.94-bin.zip`。
+請至 [Releases (`v2.9.103`)](https://github.com/taurus-agent-hw/-reterminal-sticky-muse/releases/tag/v2.9.103) 下載 `muse-gadget-v2.9.103-bin.zip`。
 
 ### 推薦：僅燒錄 App（保留 NVS / Wi-Fi / 配對資料）
 ```bash
@@ -66,20 +71,19 @@ python -m esptool --chip esp32s3 -p <COM_PORT> -b 921600 --before default-reset 
 python -m esptool --chip esp32s3 -p <COM_PORT> -b 921600 --before default-reset --after hard-reset write-flash --flash-mode dio --flash-size keep --flash-freq 80m 0x0 bootloader.bin 0x8000 partition-table.bin 0x15000 ota_data_initial.bin 0x17000 phy_init_data.bin 0x20000 muse-gadget.bin
 ```
 
-## v2.9.94 二進位檔 SHA-256 校驗碼
+## v2.9.103 二進位檔 SHA-256 校驗碼
 
 | 檔案 | 位移 | 大小 (B) | SHA-256 |
 | --- | --- | ---: | --- |
-| `muse-gadget-v2.9.94-bin.zip` | — | 2,516,996 | `b78726cd68379e9ab1bac23b4fb071969e06e4629ca67c76943b41ed36f10584` |
-| `muse-gadget.bin` | `0x20000` | 3,805,184 | `66de6a00ba127b3b803a69f994a15ef4869e8e35873487f422f229d9d30fe050` |
-| `bootloader.bin` | `0x0` | 20,208 | `9808cfdd2620ae01cc307e62c9c72b531f94f012f0d03c3d56cafaa8f6f62339` |
+| `muse-gadget-v2.9.103-bin.zip` | — | 2,614,053 | `8cf1c93e3fd3d3cec0fca01902370052e94e7e143a9bc666c98a6bef30bf9dc7` |
+| `muse-gadget.bin` | `0x20000` | 4,001,792 | `5a9cc1fdc3ab6868461fbceb5c69c6412b4d41d18715f9c76bcd163e976e8758` |
+| `bootloader.bin` | `0x0` | 21,312 | `f3a4c6a8a7a4bafd58d7f8ab0eeb11138e5f36d0aa01fd9ac9968749e6886a36` |
 | `partition-table.bin` | `0x8000` | 3,072 | `7d25daed99ba5facf3fa4d8e863d4a2e7c29ffa6bf934ad2dd78c67ce6f4c779` |
 | `ota_data_initial.bin` | `0x15000` | 8,192 | `7d2c7ac4888bfd75cd5f56e8d61f69595121183afc81556c876732fd3782c62f` |
-| `phy_init_data.bin` | `0x17000` | 144 | `6ab5d4967e217525a869b23b4a6cb737bed91ca56d793d58474d168464eec1dd` |
 
 ## 獨立注音輸入法模組（Sticky Zhuyin IME）
 
-- **發布就緒版（`v2.9.33-B167-pdca321`）**：`sticky-zhuyin-ime-v2.9.33-B167_PDCA318_321_ReleaseReady.zip` — 已整併 `pdca318`（ZWS/keycap 過濾）、`pdca320`（`canEraseWithinRegion()` Flash 擦除邊界防護）與 `pdca321`（繁中避頭尾斷行），並已清理 `__pycache__/*.pyc`。
+- **最新版（`v2.9.33-B233`）**：[`taurus-agent-hw/sticky-zhuyin-ime`](https://github.com/taurus-agent-hw/sticky-zhuyin-ime)（`sticky-zhuyin-ime-v2.9.33-B233_FullPatched.zip`）— 已與 `Muse_Sticky v2.9.103` 同步。
 
 ## 授權條款說明
 

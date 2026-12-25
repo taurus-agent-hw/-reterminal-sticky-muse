@@ -1982,8 +1982,7 @@ static char *build_register_json(void) {
     cJSON_AddStringToObject(root, "id", uuid);
     // Remember this id so the session loop can detect the register reply and
     // only then open the tunnel stream (see s_register_req_id).
-    strncpy(s_register_req_id, uuid, sizeof(s_register_req_id) - 1);
-    s_register_req_id[sizeof(s_register_req_id) - 1] = '\0';
+    strlcpy(s_register_req_id, uuid, sizeof(s_register_req_id));
     cJSON_AddStringToObject(root, "method", "link.register");
     cJSON *params = cJSON_CreateObject();
     cJSON_AddStringToObject(params, "node_id", s_node_id);
@@ -2523,6 +2522,45 @@ static char *build_register_json(void) {
         cJSON_AddItemToObject(ha_opt, "pct", p_type("integer", nullptr));
         cJSON_AddItemToObject(ha_opt, "kelvin", p_type("integer", nullptr));
         reg("ha.op", "Home Assistant appliances. action=list|control", ha_req, ha_opt, 10000);
+
+        cJSON *st_req = cJSON_CreateObject();
+        cJSON_AddItemToObject(st_req, "action", p_type("string", nullptr));
+        cJSON *st_opt = cJSON_CreateObject();
+        cJSON_AddItemToObject(st_opt, "op", p_type("string", nullptr));
+        cJSON_AddItemToObject(st_opt, "id", p_type("integer", nullptr));
+        cJSON_AddItemToObject(st_opt, "tab", p_type("integer", nullptr));
+        cJSON_AddItemToObject(st_opt, "page", p_type("integer", nullptr));
+        cJSON_AddItemToObject(st_opt, "subpage", p_type("integer", nullptr));
+        cJSON_AddItemToObject(st_opt, "s", p_type("string", nullptr));
+        cJSON_AddItemToObject(st_opt, "n", p_type("string", nullptr));
+        cJSON_AddItemToObject(st_opt, "note", p_type("string", nullptr));
+        cJSON_AddItemToObject(st_opt, "label", p_type("string", nullptr));
+        cJSON_AddItemToObject(st_opt, "order", p_type("integer", nullptr));
+        cJSON_AddItemToObject(st_opt, "visible", p_type("boolean", nullptr));
+        cJSON_AddItemToObject(st_opt, "confirm", p_type("boolean", nullptr));
+        reg("stocks.op", "Stocks watchlist (max 20). action=ls|patch; op=add|remove|clear|replace|tab|page|refresh; tab=0..2; note,order,visible,confirm", st_req, st_opt, 10000);
+
+        cJSON *nt_req = cJSON_CreateObject();
+        cJSON_AddItemToObject(nt_req, "action", p_type("string", nullptr));
+        cJSON *nt_opt = cJSON_CreateObject();
+        cJSON_AddItemToObject(nt_opt, "op", p_type("string", nullptr));
+        cJSON_AddItemToObject(nt_opt, "id", p_type("integer", nullptr));
+        cJSON_AddItemToObject(nt_opt, "t", p_type("string", nullptr));
+        cJSON_AddItemToObject(nt_opt, "m", p_type("string", nullptr));
+        cJSON_AddItemToObject(nt_opt, "b", p_type("string", nullptr));
+        cJSON_AddItemToObject(nt_opt, "v", p_type("string", nullptr));
+        cJSON_AddItemToObject(nt_opt, "line", p_type("integer", nullptr));
+        cJSON_AddItemToObject(nt_opt, "force", p_type("boolean", nullptr));
+        cJSON_AddItemToObject(nt_opt, "open", p_type("boolean", nullptr));
+        cJSON_AddItemToObject(nt_opt, "r", p_type("integer", nullptr));
+        reg("notes.op", "Notes 0..3. action=ls|get|patch", nt_req, nt_opt, 10000);
+
+        cJSON *pm_opt = cJSON_CreateObject();
+        cJSON_AddItemToObject(pm_opt, "op", p_type("string", nullptr));
+        cJSON_AddItemToObject(pm_opt, "mode", p_type("string", nullptr));
+        cJSON_AddItemToObject(pm_opt, "min", p_type("integer", nullptr));
+        cJSON_AddItemToObject(pm_opt, "task", p_type("string", nullptr));
+        reg("pomo.ctrl", "Pomodoro timer control.", nullptr, pm_opt, 10000);
 
         reg("net.status", "", nullptr, nullptr, 10000);
     }
@@ -5263,8 +5301,8 @@ static void noise_ctrl_ble_task(void *arg) {
 
 extern "C" bool noise_ctrl_ble_start(const char *node_id, const char *display_name) {
     if (s_ble_task) return true;
-    strncpy(s_node_id, node_id, sizeof(s_node_id) - 1);
-    strncpy(s_display_name, display_name, sizeof(s_display_name) - 1);
+    strlcpy(s_node_id, node_id ? node_id : "", sizeof(s_node_id));
+    strlcpy(s_display_name, display_name ? display_name : "", sizeof(s_display_name));
     if (!s_result_q) s_result_q = xQueueCreate(8, sizeof(pending_result));
     req_init();
 #if CONFIG_SPIRAM
@@ -5356,8 +5394,8 @@ extern "C" void noise_ctrl_user_action(void) {}
 
 extern "C" void noise_ctrl_init(const char *node_id, const char *display_name,
                                 noise_ctrl_status_cb on_status) {
-    strncpy(s_node_id, node_id, sizeof(s_node_id) - 1);
-    strncpy(s_display_name, display_name, sizeof(s_display_name) - 1);
+    strlcpy(s_node_id, node_id ? node_id : "", sizeof(s_node_id));
+    strlcpy(s_display_name, display_name ? display_name : "", sizeof(s_display_name));
     s_status_cb = on_status;
     s_connect_mutex = xSemaphoreCreateMutex();
     s_result_q = xQueueCreate(8, sizeof(pending_result));
@@ -5432,8 +5470,7 @@ extern "C" bool noise_ctrl_connect(const char *vm_id, const char *auth_token,
         }
     }
 
-    strncpy(s_vm_id, vm_id, sizeof(s_vm_id) - 1);
-    s_vm_id[sizeof(s_vm_id) - 1] = '\0';
+    strlcpy(s_vm_id, vm_id ? vm_id : "", sizeof(s_vm_id));
     store_wifi_ssid(network_ssid);
     free(s_auth_token);
     s_auth_token = strdup(auth_token);

@@ -720,3 +720,51 @@ void sticky_set_usb_temp_offset_c(float offset_c)
         nvs_close(h);
     }
 }
+
+
+static bool s_ds_style_loaded = false;
+static uint8_t s_ds_style_val = 0;
+
+uint8_t sticky_get_ds_style(void)
+{
+    if (!s_ds_style_loaded) {
+        s_ds_style_loaded = true;
+        nvs_handle_t h = 0;
+        if (nvs_open("sticky_cfg", NVS_READONLY, &h) == ESP_OK) {
+            uint8_t v = 0;
+            if (nvs_get_u8(h, "ds_style", &v) == ESP_OK && v <= 3) s_ds_style_val = v;
+            nvs_close(h);
+        }
+    }
+    return s_ds_style_val;
+}
+
+void sticky_set_ds_style(uint8_t style)
+{
+    if (style > 3) style = 0;
+    s_ds_style_loaded = true;
+    s_ds_style_val = style;
+    nvs_handle_t h = 0;
+    if (nvs_open("sticky_cfg", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, "ds_style", style);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+uint8_t sticky_cycle_ds_style(void)
+{
+    uint8_t next = (uint8_t)((sticky_get_ds_style() + 1u) % 4u);
+    sticky_set_ds_style(next);
+    return next;
+}
+
+const char *sticky_ds_style_label(uint8_t style)
+{
+    switch (style) {
+    case 1:  return "行事曆";
+    case 2:  return "相框時鐘";
+    case 3:  return "相簿照片";
+    default: return "休眠時鐘";
+    }
+}

@@ -80,6 +80,14 @@ void sticky_set_ds_mode(uint8_t mode);
 uint8_t sticky_cycle_ds_mode(void);
 const char *sticky_ds_mode_label(uint8_t mode);
 
+/* Sleep screen display style persisted in NVS ("ds_style"):
+ * 0 = Pure Sleep Clock (default), 1 = Deep-Sleep Calendar,
+ * 2 = Photo Frame Clock, 3 = Album Photo (clean) */
+uint8_t sticky_get_ds_style(void);
+void sticky_set_ds_style(uint8_t style);
+uint8_t sticky_cycle_ds_style(void);
+const char *sticky_ds_style_label(uint8_t style);
+
 /* Deep-Sleep Clock refresh cadence persisted in NVS ("ds_cadence"):
  * 0 = Hourly Roman numerals (extreme battery life, ~2-3.5 months) [default]
  * 1 = Daytime per-minute HH:MM fast partial refresh (desk clock, ~24-37 days) */

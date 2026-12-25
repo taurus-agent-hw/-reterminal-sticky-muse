@@ -41,7 +41,8 @@ static const char *TAG = "muse.stocks";
 
 static constexpr int kPages = 3;
 static constexpr int kPerPage = 4;
-static constexpr int kTotalSlots = kPages * kPerPage;
+static constexpr int kMaxStocks = 20;
+static constexpr int kTotalSlots = kMaxStocks;
 static constexpr int kSparkMax = 24;
 static constexpr int64_t kAutoRefreshUs = 60LL * 1000000LL;
 static constexpr int64_t kLongPressUs = 550000LL;
@@ -100,7 +101,7 @@ static const char *const kPageNames[kPages] = {
     "美股重點",
 };
 
-static const DefaultTicker kDefaults[kTotalSlots] = {
+static const DefaultTicker kDefaults[12] = {
     /* Page 0 */
     {"^TWII", "加權指數"},
     {"0050.TW", "元大台灣50"},
@@ -149,6 +150,11 @@ static const DefaultTicker kKnownNames[] = {
 };
 
 struct StockSlot {
+    uint16_t id;           /* Monotonic unique item ID (>= 1) */
+    uint8_t tab;           /* 0: 大盤, 1: 台股, 2: 美股 */
+    int16_t order;         /* Sort order ascending */
+    bool visible;          /* Show on e-ink screen */
+    char note[48];         /* UTF-8 user note */
     char symbol[16];
     char name[36];
     char currency[8];
@@ -173,11 +179,14 @@ static std::atomic<bool> s_fetching{false};
 static std::atomic<bool> s_fetch_req{false};
 static std::atomic<uint32_t> s_pending_nvs_mask{0};
 static std::atomic<int> s_page{0};
+static std::atomic<int> s_subpage{0};
 static int64_t s_last_fetch_us = 0;
 static char s_status_msg[64] = "等待更新...";
 static char s_last_time[16] = "--:--";
 static char s_page_names[kPages][24] = {};
-static StockSlot s_slots[kTotalSlots] = {};
+static StockSlot s_slots[kMaxStocks] = {};
+static int s_item_count = 0;
+static uint16_t s_next_id = 1;
 static bool s_nvs_loaded = false;
 static char s_cached_finnhub_key[72] = {};
 
@@ -236,13 +245,108 @@ static void normalize_ticker(const char *in, char *out, size_t cap)
     }
 }
 
-static void init_slot_defaults(int idx)
+static void reset_quote_fields(StockSlot &st)
 {
-    if (idx < 0 || idx >= kTotalSlots) return;
-    StockSlot &st = s_slots[idx];
-    memset(&st, 0, sizeof(st));
-    snprintf(st.symbol, sizeof(st.symbol), "%s", kDefaults[idx].symbol);
-    snprintf(st.name, sizeof(st.name), "%s", kDefaults[idx].zh_name);
+    st.currency[0] = '\0';
+    st.price = 0.0;
+    st.prev_close = 0.0;
+    st.day_high = 0.0;
+    st.day_low = 0.0;
+    st.ext_tag[0] = '\0';
+    st.valid = false;
+    st.error = false;
+    st.spark_len = 0;
+    st.prev_norm = 0;
+    st.quote_src = 0;
+}
+
+static int find_item_idx_by_id(uint16_t id)
+{
+    for (int i = 0; i < s_item_count; ++i) {
+        if (s_slots[i].id == id) return i;
+    }
+    return -1;
+}
+
+static int find_item_idx_by_symbol(const char *norm_sym)
+{
+    if (!norm_sym || !norm_sym[0]) return -1;
+    for (int i = 0; i < s_item_count; ++i) {
+        if (strcmp(s_slots[i].symbol, norm_sym) == 0) return i;
+    }
+    return -1;
+}
+
+static int collect_tab_visible_indices(int tab, int *out, int max_out)
+{
+    int n = 0;
+    for (int i = 0; i < s_item_count && n < max_out; ++i) {
+        if ((int)s_slots[i].tab == tab && s_slots[i].visible) {
+            out[n++] = i;
+        }
+    }
+    for (int i = 1; i < n; ++i) {
+        int key = out[i];
+        int j = i - 1;
+        while (j >= 0 && (s_slots[out[j]].order > s_slots[key].order ||
+               (s_slots[out[j]].order == s_slots[key].order && s_slots[out[j]].id > s_slots[key].id))) {
+            out[j + 1] = out[j];
+            --j;
+        }
+        out[j + 1] = key;
+    }
+    return n;
+}
+
+static int parse_tab_param(cJSON *tj, int default_tab)
+{
+    if (!tj) return default_tab;
+    if (cJSON_IsNumber(tj)) {
+        int v = tj->valueint;
+        return (v >= 0 && v < kPages) ? v : -1;
+    }
+    if (cJSON_IsString(tj) && tj->valuestring && tj->valuestring[0]) {
+        const char *ts = tj->valuestring;
+        for (int p = 0; p < kPages; ++p) {
+            if (strcmp(ts, s_page_names[p]) == 0 || strcmp(ts, kPageNames[p]) == 0) return p;
+        }
+        if (strcmp(ts, "index") == 0 || strcmp(ts, "market") == 0 || strcmp(ts, "0") == 0) return 0;
+        if (strcmp(ts, "tw") == 0 || strcmp(ts, "TW") == 0 || strcmp(ts, "1") == 0) return 1;
+        if (strcmp(ts, "us") == 0 || strcmp(ts, "US") == 0 || strcmp(ts, "2") == 0) return 2;
+        return -1;
+    }
+    return -1;
+}
+
+static void save_watchlist_nvs_v2(void)
+{
+    cJSON *arr = cJSON_CreateArray();
+    if (!arr) return;
+    for (int i = 0; i < s_item_count; ++i) {
+        const StockSlot &st = s_slots[i];
+        cJSON *row = cJSON_CreateArray();
+        if (!row) continue;
+        cJSON_AddItemToArray(row, cJSON_CreateNumber(st.id));
+        cJSON_AddItemToArray(row, cJSON_CreateString(st.symbol));
+        cJSON_AddItemToArray(row, cJSON_CreateString(st.name));
+        cJSON_AddItemToArray(row, cJSON_CreateNumber(st.tab));
+        cJSON_AddItemToArray(row, cJSON_CreateNumber(st.order));
+        cJSON_AddItemToArray(row, cJSON_CreateBool(st.visible));
+        cJSON_AddItemToArray(row, cJSON_CreateString(st.note));
+        cJSON_AddItemToArray(arr, row);
+    }
+    char *json = cJSON_PrintUnformatted(arr);
+    cJSON_Delete(arr);
+    if (!json) return;
+
+    nvs_handle_t h = 0;
+    if (nvs_open(kNvsNs, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_str(h, "v2_items", json);
+        nvs_set_u16(h, "next_id", s_next_id);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    cJSON_free(json);
 }
 
 static void load_watchlist_nvs(void)
@@ -251,7 +355,9 @@ static void load_watchlist_nvs(void)
     for (int p = 0; p < kPages; ++p) {
         snprintf(s_page_names[p], sizeof(s_page_names[p]), "%s", kPageNames[p]);
     }
-    for (int i = 0; i < kTotalSlots; ++i) init_slot_defaults(i);
+    s_item_count = 0;
+    s_next_id = 1;
+    memset(s_slots, 0, sizeof(s_slots));
 
     nvs_handle_t h = 0;
     if (nvs_open(kNvsNs, NVS_READONLY, &h) == ESP_OK) {
@@ -264,26 +370,58 @@ static void load_watchlist_nvs(void)
                 copy_utf8_safe_stk(s_page_names[p], sizeof(s_page_names[p]), tval);
             }
         }
-        for (int i = 0; i < kTotalSlots; ++i) {
-            char key[8];
-            snprintf(key, sizeof(key), "s%d", i);
-            char val[16] = {};
-            size_t len = sizeof(val);
-            if (nvs_get_str(h, key, val, &len) == ESP_OK && val[0]) {
-                normalize_ticker(val, s_slots[i].symbol, sizeof(s_slots[i].symbol));
-                const char *kn = lookup_known_name(s_slots[i].symbol);
-                if (kn) {
-                    copy_utf8_safe_stk(s_slots[i].name, sizeof(s_slots[i].name), kn);
-                } else {
-                    char nkey[8], nval[36] = {};
-                    snprintf(nkey, sizeof(nkey), "n%d", i);
-                    size_t nlen = sizeof(nval);
-                    if (nvs_get_str(h, nkey, nval, &nlen) == ESP_OK && nval[0]) {
-                        copy_utf8_safe_stk(s_slots[i].name, sizeof(s_slots[i].name), nval);
-                    } else {
-                        copy_utf8_safe_stk(s_slots[i].name, sizeof(s_slots[i].name), s_slots[i].symbol);
+        uint16_t nid = 1;
+        if (nvs_get_u16(h, "next_id", &nid) == ESP_OK && nid >= 1) {
+            s_next_id = nid;
+        }
+        size_t jlen = 0;
+        if (nvs_get_str(h, "v2_items", nullptr, &jlen) == ESP_OK && jlen > 1 && jlen < 3900) {
+            char *jbuf = (char *)malloc(jlen + 1);
+            if (jbuf) {
+                if (nvs_get_str(h, "v2_items", jbuf, &jlen) == ESP_OK) {
+                    jbuf[jlen] = '\0';
+                    cJSON *arr = cJSON_Parse(jbuf);
+                    if (cJSON_IsArray(arr)) {
+                        int n = cJSON_GetArraySize(arr);
+                        for (int i = 0; i < n && s_item_count < kMaxStocks; ++i) {
+                            cJSON *row = cJSON_GetArrayItem(arr, i);
+                            if (!cJSON_IsArray(row) || cJSON_GetArraySize(row) < 6) continue;
+                            cJSON *id_j = cJSON_GetArrayItem(row, 0);
+                            cJSON *sym_j = cJSON_GetArrayItem(row, 1);
+                            cJSON *nm_j = cJSON_GetArrayItem(row, 2);
+                            cJSON *tab_j = cJSON_GetArrayItem(row, 3);
+                            cJSON *ord_j = cJSON_GetArrayItem(row, 4);
+                            cJSON *vis_j = cJSON_GetArrayItem(row, 5);
+                            cJSON *note_j = (cJSON_GetArraySize(row) >= 7) ? cJSON_GetArrayItem(row, 6) : nullptr;
+                            if (!cJSON_IsString(sym_j) || !sym_j->valuestring || !sym_j->valuestring[0]) continue;
+                            StockSlot &st = s_slots[s_item_count];
+                            memset(&st, 0, sizeof(st));
+                            char norm[16] = {};
+                            normalize_ticker(sym_j->valuestring, norm, sizeof(norm));
+                            if (!norm[0]) continue;
+                            uint16_t id = (cJSON_IsNumber(id_j) && id_j->valueint >= 1)
+                                              ? (uint16_t)id_j->valueint
+                                              : s_next_id++;
+                            if (id >= s_next_id) s_next_id = (uint16_t)(id + 1);
+                            st.id = id;
+                            st.tab = (cJSON_IsNumber(tab_j) && tab_j->valueint >= 0 && tab_j->valueint < kPages)
+                                         ? (uint8_t)tab_j->valueint : 0;
+                            st.order = cJSON_IsNumber(ord_j) ? (int16_t)ord_j->valueint : (int16_t)(s_item_count * 10);
+                            st.visible = cJSON_IsBool(vis_j) ? cJSON_IsTrue(vis_j) : true;
+                            copy_utf8_safe_stk(st.symbol, sizeof(st.symbol), norm);
+                            const char *kn = lookup_known_name(norm);
+                            const char *nm = (cJSON_IsString(nm_j) && nm_j->valuestring && nm_j->valuestring[0])
+                                                 ? nm_j->valuestring : (kn ? kn : norm);
+                            copy_utf8_safe_stk(st.name, sizeof(st.name), nm);
+                            if (cJSON_IsString(note_j) && note_j->valuestring) {
+                                copy_utf8_safe_stk(st.note, sizeof(st.note), note_j->valuestring);
+                            }
+                            s_item_count++;
+                        }
                     }
+                    if (arr) cJSON_Delete(arr);
                 }
+                free(jbuf);
             }
         }
         nvs_close(h);
@@ -293,20 +431,8 @@ static void load_watchlist_nvs(void)
 
 static void save_slot_nvs(int idx, const char *symbol, const char *zh_name = nullptr)
 {
-    if (idx < 0 || idx >= kTotalSlots) return;
-    nvs_handle_t h = 0;
-    if (nvs_open(kNvsNs, NVS_READWRITE, &h) == ESP_OK) {
-        char key[8];
-        snprintf(key, sizeof(key), "s%d", idx);
-        nvs_set_str(h, key, symbol);
-        if (zh_name && zh_name[0]) {
-            char nkey[8];
-            snprintf(nkey, sizeof(nkey), "n%d", idx);
-            nvs_set_str(h, nkey, zh_name);
-        }
-        nvs_commit(h);
-        nvs_close(h);
-    }
+    (void)idx; (void)symbol; (void)zh_name;
+    save_watchlist_nvs_v2();
 }
 
 static void save_tab_nvs(int page, const char *name)
@@ -833,20 +959,34 @@ static void fetch_worker_task(void *)
         }
 
         const int pg = s_page.load();
-        const int base = pg * kPerPage;
+        int vis_idx[kMaxStocks];
+        int vis_n = 0;
+        int sp = s_subpage.load();
         xSemaphoreTake(s_mtx, portMAX_DELAY);
-        snprintf(s_status_msg, sizeof(s_status_msg), "更新中...");
+        vis_n = collect_tab_visible_indices(pg, vis_idx, kMaxStocks);
+        int max_sp = (vis_n > 0) ? ((vis_n - 1) / kPerPage) : 0;
+        if (sp > max_sp) { sp = max_sp; s_subpage.store(sp); }
+        if (sp < 0) { sp = 0; s_subpage.store(0); }
+        int page_ids[kPerPage] = {};
+        int page_cnt = 0;
+        int base = sp * kPerPage;
+        for (int i = 0; i < kPerPage && (base + i) < vis_n; ++i) {
+            page_ids[page_cnt++] = s_slots[vis_idx[base + i]].id;
+        }
+        snprintf(s_status_msg, sizeof(s_status_msg), (page_cnt > 0) ? "更新中..." : "尚無自選股");
         xSemaphoreGive(s_mtx);
         s_dirty.store(true);
 
         int ok_cnt = 0;
-        for (int i = 0; i < kPerPage; ++i) {
-            if (!s_open.load() || s_page.load() != pg) break;
+        for (int i = 0; i < page_cnt; ++i) {
+            if (!s_open.load() || s_page.load() != pg || s_subpage.load() != sp) break;
             StockSlot work = {};
+            int idx_now = -1;
             xSemaphoreTake(s_mtx, portMAX_DELAY);
-            work = s_slots[base + i];
+            idx_now = find_item_idx_by_id((uint16_t)page_ids[i]);
+            if (idx_now >= 0) work = s_slots[idx_now];
             xSemaphoreGive(s_mtx);
-            if (!work.symbol[0]) continue;
+            if (idx_now < 0 || !work.symbol[0]) continue;
 
             bool ok = fetch_yahoo_once(work.symbol, work, buf, cap);
             if (!ok) {
@@ -857,14 +997,11 @@ static void fetch_worker_task(void *)
                     ok = fetch_yahoo_once(alt, work, buf, cap);
                     if (ok) {
                         snprintf(work.symbol, sizeof(work.symbol), "%s", alt);
-                        if ((base + i) < 32) s_pending_nvs_mask.fetch_or(1u << (base + i));
+                        s_pending_nvs_mask.fetch_or(1u);
                     }
                 }
-            } else {
-                if ((base + i) < 32) s_pending_nvs_mask.fetch_or(1u << (base + i));
             }
             work.quote_src = 0;
-            /* Overlay real-time quote: TWSE MIS for Taiwan stocks (no-backend), or Finnhub if personal API key configured */
             bool rt_ok = fetch_twse_realtime_slot(work.symbol, work, buf, cap);
             if (rt_ok) {
                 work.quote_src = 1;
@@ -887,8 +1024,14 @@ static void fetch_worker_task(void *)
                 work.error = true;
             }
             xSemaphoreTake(s_mtx, portMAX_DELAY);
-            if (strncmp(s_slots[base + i].symbol, work.symbol, 4) == 0) {
-                s_slots[base + i] = work;
+            int upd_idx = find_item_idx_by_id((uint16_t)page_ids[i]);
+            if (upd_idx >= 0) {
+                /* Preserve metadata that may have been edited mid-fetch */
+                work.tab = s_slots[upd_idx].tab;
+                work.order = s_slots[upd_idx].order;
+                work.visible = s_slots[upd_idx].visible;
+                copy_utf8_safe_stk(work.note, sizeof(work.note), s_slots[upd_idx].note);
+                s_slots[upd_idx] = work;
             }
             xSemaphoreGive(s_mtx);
         }
@@ -897,10 +1040,12 @@ static void fetch_worker_task(void *)
         if (ok_cnt > 0) {
             format_now_hhmm(s_last_time, sizeof(s_last_time));
         }
-        if (ok_cnt == kPerPage) {
+        if (page_cnt == 0) {
+            snprintf(s_status_msg, sizeof(s_status_msg), "尚無自選股");
+        } else if (ok_cnt == page_cnt) {
             snprintf(s_status_msg, sizeof(s_status_msg), "已更新 %s", s_last_time);
         } else if (ok_cnt > 0) {
-            snprintf(s_status_msg, sizeof(s_status_msg), "部分更新 %s (%d/%d)", s_last_time, ok_cnt, kPerPage);
+            snprintf(s_status_msg, sizeof(s_status_msg), "部分更新 %s (%d/%d)", s_last_time, ok_cnt, page_cnt);
         } else if (s_last_time[0] && strcmp(s_last_time, "--:--") != 0) {
             snprintf(s_status_msg, sizeof(s_status_msg), "更新失敗（保留 %s 報價）", s_last_time);
         } else {
@@ -923,8 +1068,7 @@ static void ensure_worker(void)
 
 static void format_price(double p, char *out, size_t cap)
 {
-    if (p >= 1000.0) snprintf(out, cap, "%.1f", p);
-    else if (p >= 10.0) snprintf(out, cap, "%.2f", p);
+    if (p >= 10.0) snprintf(out, cap, "%.2f", p);
     else snprintf(out, cap, "%.3f", p);
 }
 
@@ -981,6 +1125,16 @@ static void draw_vec_refresh(freeink::ui::DisplayTarget *t, int cx, int cy, int 
             freeink::ui::Point{(int16_t)(cx + r - 7), (int16_t)(cy - 2)}, 2, ink);
 }
 
+static void draw_vec_tri(freeink::ui::DisplayTarget *t, int cx, int cy, int sz, bool right)
+{
+    Paint ink = Paint::solid(Color::Black);
+    for (int i = 0; i <= sz; ++i) {
+        int h = sz - i;
+        int x = right ? (cx - sz / 2 + i) : (cx + sz / 2 - i);
+        t->fill(Rect{(int16_t)x, (int16_t)(cy - h), 1, (int16_t)(h * 2 + 1)}, ink);
+    }
+}
+
 static constexpr int kHeaderH = 66;
 static constexpr int kTabY = 66;
 static constexpr int kTabH = 54;
@@ -1007,15 +1161,15 @@ static void on_stock_symbol_confirmed(const char *text, void *ctx)
     s_editing = false;
     char norm[16] = {};
     normalize_ticker(text ? text : "", norm, sizeof(norm));
-    if (norm[0] && slot >= 0 && slot < kTotalSlots) {
+    if (norm[0] && slot >= 0 && slot < s_item_count) {
         xSemaphoreTake(s_mtx, portMAX_DELAY);
         StockSlot &st = s_slots[slot];
-        memset(&st, 0, sizeof(st));
+        reset_quote_fields(st);
         snprintf(st.symbol, sizeof(st.symbol), "%.15s", norm);
         const char *kn = lookup_known_name(norm);
         copy_utf8_safe_stk(st.name, sizeof(st.name), kn ? kn : norm);
         xSemaphoreGive(s_mtx);
-        save_slot_nvs(slot, norm, kn);
+        save_watchlist_nvs_v2();
         s_fetch_req.store(true);
     }
     request_draw();
@@ -1032,6 +1186,48 @@ static void on_tab_name_confirmed(const char *text, void *ctx)
         save_tab_nvs(pg, s_page_names[pg]);
     }
     request_draw();
+}
+
+static void on_stock_add_confirmed(const char *text, void *ctx)
+{
+    int tab = (int)(intptr_t)ctx;
+    s_editing = false;
+    char norm[16] = {};
+    normalize_ticker(text ? text : "", norm, sizeof(norm));
+    if (norm[0] && tab >= 0 && tab < kPages) {
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        if (s_item_count < kMaxStocks) {
+            int max_ord = -10;
+            for (int i = 0; i < s_item_count; ++i) {
+                if ((int)s_slots[i].tab == tab && s_slots[i].order > max_ord) max_ord = s_slots[i].order;
+            }
+            StockSlot &st = s_slots[s_item_count++];
+            memset(&st, 0, sizeof(st));
+            st.id = s_next_id++;
+            if (s_next_id == 0) s_next_id = 1;
+            st.tab = (uint8_t)tab;
+            st.order = (int16_t)(max_ord + 10);
+            st.visible = true;
+            copy_utf8_safe_stk(st.symbol, sizeof(st.symbol), norm);
+            const char *kn = lookup_known_name(norm);
+            copy_utf8_safe_stk(st.name, sizeof(st.name), kn ? kn : norm);
+            s_fetch_req.store(true);
+        }
+        xSemaphoreGive(s_mtx);
+        save_watchlist_nvs_v2();
+    }
+    request_draw();
+}
+
+static void open_add_stock_editor(int tab)
+{
+    s_edit_buf[0] = '\0';
+    static const char *const kStockChips[6] = {".TW", ".TWO", "^", "2330", "0050", "NVDA"};
+    s_editing = true;
+    toolbox_kbd::modal().open("新增自選股代號", s_edit_buf, 15,
+                              sticky_keyboard::Layer::English,
+                              kStockChips, 6,
+                              on_stock_add_confirmed, (void *)(intptr_t)tab);
 }
 
 static void open_symbol_editor(int slot)
@@ -1221,10 +1417,13 @@ static void draw_detail_screen(void)
     }
 
     const int by = L.by;
+    const int b3 = W / 3;
     t->fill(Rect{0, (int16_t)(by - 12), (int16_t)W, 1}, ink);
-    t->fill(Rect{(int16_t)(W / 2), (int16_t)(by - 12), 1, 84}, ink);
-    draw_text_centered(W / 4, by + 12, FONT_M20, s_fetching.load() ? "更新中..." : "立即更新");
-    draw_text_centered(W * 3 / 4, by + 12, FONT_M20, "修改代號");
+    t->fill(Rect{(int16_t)b3, (int16_t)(by - 12), 1, 84}, ink);
+    t->fill(Rect{(int16_t)(b3 * 2), (int16_t)(by - 12), 1, 84}, ink);
+    draw_text_centered(b3 / 2, by + 12, FONT_M20, s_fetching.load() ? "更新中..." : "立即更新");
+    draw_text_centered(b3 + b3 / 2, by + 12, FONT_M20, "修改代號");
+    draw_text_centered(b3 * 2 + b3 / 2, by + 12, FONT_M20, "刪除");
 }
 
 void stocks_screen(Screen &screen)
@@ -1262,13 +1461,29 @@ void stocks_screen(Screen &screen)
     const int tw = W / kPages;
     char tab_copy[kPages][24];
     char status_copy[128];
-    StockSlot page_slots[kPerPage];
+    StockSlot page_slots[kPerPage] = {};
+    int page_cnt = 0;
+    int vis_n = 0;
+    int sp = s_subpage.load();
+    int total_sp = 1;
     xSemaphoreTake(s_mtx, portMAX_DELAY);
     for (int i = 0; i < kPages; ++i) {
         copy_utf8_safe_stk(tab_copy[i], sizeof(tab_copy[i]), s_page_names[i]);
     }
-    snprintf(status_copy, sizeof(status_copy), "%s  單點詳情/長按編輯", s_status_msg);
-    for (int i = 0; i < kPerPage; ++i) page_slots[i] = s_slots[pg * kPerPage + i];
+    int vis_idx[kMaxStocks];
+    vis_n = collect_tab_visible_indices(pg, vis_idx, kMaxStocks);
+    total_sp = (vis_n > 0) ? ((vis_n + kPerPage - 1) / kPerPage) : 1;
+    if (sp >= total_sp) { sp = total_sp - 1; s_subpage.store(sp); }
+    if (sp < 0) { sp = 0; s_subpage.store(0); }
+    int base = sp * kPerPage;
+    for (int i = 0; i < kPerPage && (base + i) < vis_n; ++i) {
+        page_slots[page_cnt++] = s_slots[vis_idx[base + i]];
+    }
+    if (page_cnt == 0) {
+        snprintf(status_copy, sizeof(status_copy), "本分頁尚無自選股");
+    } else {
+        snprintf(status_copy, sizeof(status_copy), "%s  ·  單點詳情 / 長按編輯", s_status_msg);
+    }
     xSemaphoreGive(s_mtx);
 
     for (int i = 0; i < kPages; ++i) {
@@ -1281,9 +1496,20 @@ void stocks_screen(Screen &screen)
     t->fill(Rect{0, (int16_t)(kTabY + kTabH), (int16_t)W, 1}, ink);
 
     draw_text(18, kTabY + kTabH + 9, FONT_M16, status_copy);
-    {
+    if (total_sp > 1) {
+        char pinfo[16];
+        snprintf(pinfo, sizeof(pinfo), "%d/%d", sp + 1, total_sp);
+        int pw = text_width(FONT_M16, pinfo);
+        const int ay = kTabY + kTabH + 17;
+        const int rx = W - 26;
+        const int tx = rx - 14 - pw;
+        const int lx = tx - 14;
+        draw_vec_tri(t, rx, ay, 5, true);
+        draw_text(tx, kTabY + kTabH + 9, FONT_M16, pinfo);
+        draw_vec_tri(t, lx, ay, 5, false);
+    } else {
         bool has_twse = false, has_finn = false, has_yah = false;
-        for (int i = 0; i < kPerPage; ++i) {
+        for (int i = 0; i < page_cnt; ++i) {
             if (!page_slots[i].valid) continue;
             if (page_slots[i].quote_src == 1) has_twse = true;
             else if (page_slots[i].quote_src == 2) has_finn = true;
@@ -1300,12 +1526,25 @@ void stocks_screen(Screen &screen)
     }
     t->fill(Rect{0, (int16_t)kListTop, (int16_t)W, 1}, ink);
 
+    if (page_cnt == 0) {
+        const int cy = kListTop + (H - kListTop) / 2;
+        draw_text_centered(W / 2, cy - 42, FONT_M20, "本分頁尚無自選股");
+        const int bw = 220, bh = 52;
+        const int bx = (W - bw) / 2, by = cy + 6;
+        t->fill(Rect{(int16_t)bx, (int16_t)by, (int16_t)bw, 2}, ink);
+        t->fill(Rect{(int16_t)bx, (int16_t)(by + bh - 2), (int16_t)bw, 2}, ink);
+        t->fill(Rect{(int16_t)bx, (int16_t)by, 2, (int16_t)bh}, ink);
+        t->fill(Rect{(int16_t)(bx + bw - 2), (int16_t)by, 2, (int16_t)bh}, ink);
+        draw_text_centered(W / 2, by + 16, FONT_M20, "+ 新增自選股");
+        return;
+    }
+
     const bool land = (W >= 600);
     if (land) {
         t->fill(Rect{(int16_t)(W / 2), (int16_t)kListTop, 1, (int16_t)(H - kListTop - 16)}, ink);
     }
 
-    for (int i = 0; i < kPerPage; ++i) {
+    for (int i = 0; i < page_cnt; ++i) {
         const Rect c = card_rect(i, W, H);
         const StockSlot &st = page_slots[i];
 
@@ -1346,6 +1585,16 @@ void stocks_screen(Screen &screen)
             int lw = text_width(FONT_M20, lm);
             draw_text(c.x + c.width - 20 - lw, c.y + 28, FONT_M20, lm);
         }
+    }
+
+    if (page_cnt < kPerPage && vis_n < kMaxStocks) {
+        const Rect c = card_rect(page_cnt, W, H);
+        if (!land && page_cnt > 0) {
+            t->fill(Rect{18, c.y, (int16_t)(W - 36), 1}, ink);
+        } else if (land && page_cnt >= 2) {
+            t->fill(Rect{18, c.y, (int16_t)(W - 36), 1}, ink);
+        }
+        draw_text_centered(c.x + c.width / 2, c.y + c.height / 2 - 12, FONT_M20, "+ 新增自選股");
     }
 }
 
@@ -1393,13 +1642,27 @@ bool stocks_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us)
             return true;
         }
         if (y >= H - 84) {
-            if (x < W / 2) {
+            const int b3 = W / 3;
+            if (x < b3) {
                 if (!s_fetching.load()) s_fetch_req.store(true);
                 request_draw();
-            } else {
+            } else if (x < b3 * 2) {
                 int sl = s_detail_slot;
                 s_detail_slot = -1;
                 open_symbol_editor(sl);
+            } else {
+                int sl = s_detail_slot;
+                s_detail_slot = -1;
+                xSemaphoreTake(s_mtx, portMAX_DELAY);
+                if (sl >= 0 && sl < s_item_count) {
+                    for (int i = sl; i + 1 < s_item_count; ++i) s_slots[i] = s_slots[i + 1];
+                    s_item_count--;
+                    memset(&s_slots[s_item_count], 0, sizeof(StockSlot));
+                }
+                xSemaphoreGive(s_mtx);
+                save_watchlist_nvs_v2();
+                s_dirty.store(true);
+                request_draw();
             }
             return true;
         }
@@ -1433,6 +1696,7 @@ bool stocks_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us)
                                           on_tab_name_confirmed, (void *)(intptr_t)i);
             } else if (s_page.load() != i) {
                 s_page.store(i);
+                s_subpage.store(0);
                 s_fetch_req.store(true);
                 request_draw();
             }
@@ -1440,17 +1704,60 @@ bool stocks_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us)
         return true;
     }
 
-    for (int i = 0; i < kPerPage; ++i) {
-        const Rect c = card_rect(i, W, H);
-        if (x >= c.x && x <= c.x + c.width && y >= c.y && y <= c.y + c.height) {
-            int slot = s_page.load() * kPerPage + i;
-            if (is_long) {
-                open_symbol_editor(slot);
-            } else {
-                s_detail_slot = slot;
-                request_draw();
-            }
+    /* Sub-page pagination tap strip in status bar (◀ p/N ▶) */
+    if (y > kTabY + kTabH && y < kListTop && x >= W - 180) {
+        int pg = s_page.load();
+        int vis_idx[kMaxStocks];
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        int vis_n = collect_tab_visible_indices(pg, vis_idx, kMaxStocks);
+        xSemaphoreGive(s_mtx);
+        int total_sp = (vis_n > 0) ? ((vis_n + kPerPage - 1) / kPerPage) : 1;
+        if (total_sp > 1) {
+            int sp = s_subpage.load();
+            if (x < W - 90) sp = (sp > 0) ? (sp - 1) : (total_sp - 1);
+            else sp = (sp + 1 < total_sp) ? (sp + 1) : 0;
+            s_subpage.store(sp);
+            s_fetch_req.store(true);
+            request_draw();
             return true;
+        }
+    }
+
+    {
+        int pg = s_page.load();
+        int sp = s_subpage.load();
+        int vis_idx[kMaxStocks];
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        int vis_n = collect_tab_visible_indices(pg, vis_idx, kMaxStocks);
+        xSemaphoreGive(s_mtx);
+        int base = sp * kPerPage;
+        int page_cnt = 0;
+        for (int i = 0; i < kPerPage && (base + i) < vis_n; ++i) {
+            page_cnt++;
+            const Rect c = card_rect(i, W, H);
+            if (x >= c.x && x <= c.x + c.width && y >= c.y && y <= c.y + c.height) {
+                int slot = vis_idx[base + i];
+                if (is_long) {
+                    open_symbol_editor(slot);
+                } else {
+                    s_detail_slot = slot;
+                    request_draw();
+                }
+                return true;
+            }
+        }
+        if (page_cnt == 0 && y >= kListTop) {
+            const int cy = kListTop + (H - kListTop) / 2;
+            if (y >= cy - 20 && y <= cy + 80 && x >= (W - 260) / 2 && x <= (W + 260) / 2) {
+                open_add_stock_editor(pg);
+                return true;
+            }
+        } else if (page_cnt > 0 && page_cnt < kPerPage && vis_n < kMaxStocks) {
+            const Rect c = card_rect(page_cnt, W, H);
+            if (x >= c.x && x <= c.x + c.width && y >= c.y && y <= c.y + c.height) {
+                open_add_stock_editor(pg);
+                return true;
+            }
         }
     }
 
@@ -1459,17 +1766,10 @@ bool stocks_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us)
 
 bool stocks_tick(void)
 {
-    if (uint32_t mask = s_pending_nvs_mask.exchange(0)) {
-        for (int i = 0; i < kTotalSlots && i < 32; ++i) {
-            if (mask & (1u << i)) {
-                char sym[16] = {}, nm[32] = {};
-                if (s_mtx && xSemaphoreTake(s_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
-                    strlcpy(sym, s_slots[i].symbol, sizeof(sym));
-                    strlcpy(nm, s_slots[i].name, sizeof(nm));
-                    xSemaphoreGive(s_mtx);
-                }
-                if (sym[0]) save_slot_nvs(i, sym, nm);
-            }
+    if (s_pending_nvs_mask.exchange(0)) {
+        if (s_mtx && xSemaphoreTake(s_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
+            save_watchlist_nvs_v2();
+            xSemaphoreGive(s_mtx);
         }
     }
     if (!s_open.load()) return false;
@@ -1491,25 +1791,83 @@ bool stocks_tick(void)
 
 }  // namespace muse_eink
 
-extern "C" cJSON *muse_eink_stocks_ls_json(void)
+extern "C" cJSON *muse_eink_stocks_ls_json(cJSON *params, const char **err_code, const char **err_msg)
 {
     using namespace muse_eink;
+    if (!s_mtx) s_mtx = xSemaphoreCreateMutex();
+    bool locked = (s_mtx && xSemaphoreTake(s_mtx, pdMS_TO_TICKS(100)) == pdTRUE);
+    struct StkLsGuard { bool l; ~StkLsGuard() { if (l && s_mtx) xSemaphoreGive(s_mtx); } } guard{locked};
+
     load_watchlist_nvs();
+    int filter_tab = -1;
+    if (params) {
+        cJSON *tj = cJSON_GetObjectItem(params, "tab");
+        if (!tj) tj = cJSON_GetObjectItem(params, "page");
+        if (tj && !cJSON_IsNull(tj)) {
+            filter_tab = parse_tab_param(tj, -1);
+            if (filter_tab < 0 || filter_tab >= kPages) {
+                if (err_code) *err_code = "invalid_param";
+                if (err_msg) *err_msg = "tab/page must be 0..2";
+                return nullptr;
+            }
+        }
+    }
+
     cJSON *out = cJSON_CreateObject();
     if (!out) return nullptr;
     cJSON_AddBoolToObject(out, "ok", true);
+    const int reported_page = (filter_tab >= 0) ? filter_tab : s_page.load();
+    cJSON_AddNumberToObject(out, "page", reported_page);
+    if (filter_tab >= 0) {
+        cJSON_AddNumberToObject(out, "tab", filter_tab);
+    }
+    cJSON_AddNumberToObject(out, "subpage", s_subpage.load());
+    cJSON_AddNumberToObject(out, "max", kMaxStocks);
+    cJSON_AddNumberToObject(out, "count", s_item_count);
+    cJSON_AddStringToObject(out, "src", "public_web");
+
+    cJSON *tabs = cJSON_CreateArray();
+    for (int p = 0; p < kPages; ++p) {
+        cJSON_AddItemToArray(tabs, cJSON_CreateString(s_page_names[p]));
+    }
+    cJSON_AddItemToObject(out, "tabs", tabs);
+
     cJSON *cols = cJSON_CreateArray();
-    cJSON_AddItemToArray(cols, cJSON_CreateString("i"));
-    cJSON_AddItemToArray(cols, cJSON_CreateString("s"));
-    cJSON_AddItemToArray(cols, cJSON_CreateString("n"));
+    const char *col_names[] = {"id", "s", "n", "tab", "order", "visible", "note", "p", "d", "pct", "cur", "v", "src"};
+    for (const char *cn : col_names) cJSON_AddItemToArray(cols, cJSON_CreateString(cn));
     cJSON_AddItemToObject(out, "c", cols);
+
     cJSON *rows = cJSON_CreateArray();
-    for (int i = 0; i < kTotalSlots; ++i) {
+    int matched = 0;
+    for (int i = 0; i < s_item_count; ++i) {
+        const StockSlot &st = s_slots[i];
+        if (filter_tab >= 0 && (int)st.tab != filter_tab) continue;
+        matched++;
         cJSON *jr = cJSON_CreateArray();
-        cJSON_AddItemToArray(jr, cJSON_CreateNumber(i));
-        cJSON_AddItemToArray(jr, cJSON_CreateString(s_slots[i].symbol));
-        cJSON_AddItemToArray(jr, cJSON_CreateString(s_slots[i].name));
+        cJSON_AddItemToArray(jr, cJSON_CreateNumber(st.id));
+        cJSON_AddItemToArray(jr, cJSON_CreateString(st.symbol));
+        cJSON_AddItemToArray(jr, cJSON_CreateString(st.name));
+        cJSON_AddItemToArray(jr, cJSON_CreateNumber(st.tab));
+        cJSON_AddItemToArray(jr, cJSON_CreateNumber(st.order));
+        cJSON_AddItemToArray(jr, cJSON_CreateBool(st.visible));
+        cJSON_AddItemToArray(jr, cJSON_CreateString(st.note));
+        double delta = 0.0;
+        double pct = 0.0;
+        if (st.valid && st.prev_close > 0.0) {
+            delta = st.price - st.prev_close;
+            pct = (delta / st.prev_close) * 100.0;
+        }
+        cJSON_AddItemToArray(jr, cJSON_CreateNumber(st.valid ? st.price : 0.0));
+        cJSON_AddItemToArray(jr, cJSON_CreateNumber(st.valid ? delta : 0.0));
+        cJSON_AddItemToArray(jr, cJSON_CreateNumber(st.valid ? pct : 0.0));
+        cJSON_AddItemToArray(jr, cJSON_CreateString(st.currency[0] ? st.currency : ""));
+        cJSON_AddItemToArray(jr, cJSON_CreateBool(st.valid));
+        const char *qsrc = (st.quote_src == 1) ? "twse" : ((st.quote_src == 2) ? "finnhub" : "yahoo");
+        cJSON_AddItemToArray(jr, cJSON_CreateString(qsrc));
         cJSON_AddItemToArray(rows, jr);
+    }
+    if (filter_tab >= 0) {
+        cJSON_AddNumberToObject(out, "tab_count", matched);
     }
     cJSON_AddItemToObject(out, "r", rows);
     return out;
@@ -1526,19 +1884,83 @@ extern "C" cJSON *muse_eink_stocks_patch_json(cJSON *params, const char **err_co
         if (err_msg) *err_msg = "params required";
         return nullptr;
     }
-    cJSON *id_j = cJSON_GetObjectItem(params, "id");
-    if (!cJSON_IsNumber(id_j)) id_j = cJSON_GetObjectItem(params, "slot");
-    if (!cJSON_IsNumber(id_j) || id_j->valueint < 0 || id_j->valueint >= kTotalSlots) {
-        if (err_code) *err_code = "invalid_param";
-        if (err_msg) *err_msg = "id out of range";
+    cJSON *op_j = cJSON_GetObjectItem(params, "op");
+    if (!cJSON_IsString(op_j) || !op_j->valuestring || !op_j->valuestring[0]) {
+        if (err_code) *err_code = "missing_param";
+        if (err_msg) *err_msg = "op required (add|remove|clear|replace|tab|page|refresh)";
         return nullptr;
     }
-    const int idx = id_j->valueint;
-    cJSON *op_j = cJSON_GetObjectItem(params, "op");
-    const char *op = (cJSON_IsString(op_j) && op_j->valuestring) ? op_j->valuestring : "set";
+    const char *op = op_j->valuestring;
     load_watchlist_nvs();
 
-    if (strcmp(op, "set") == 0) {
+    if (strcmp(op, "page") == 0) {
+        cJSON *pj = cJSON_GetObjectItem(params, "page");
+        if (!cJSON_IsNumber(pj)) pj = cJSON_GetObjectItem(params, "tab");
+        if (!cJSON_IsNumber(pj) || pj->valueint < 0 || pj->valueint >= kPages) {
+            if (err_code) *err_code = "invalid_param";
+            if (err_msg) *err_msg = "page out of range (0..2)";
+            return nullptr;
+        }
+        const int pg = pj->valueint;
+        s_page.store(pg);
+        cJSON *spj = cJSON_GetObjectItem(params, "subpage");
+        s_subpage.store((cJSON_IsNumber(spj) && spj->valueint >= 0) ? spj->valueint : 0);
+        s_fetch_req.store(true);
+        s_dirty.store(true);
+        cJSON *out = cJSON_CreateObject();
+        if (!out) return nullptr;
+        cJSON_AddBoolToObject(out, "ok", true);
+        cJSON_AddNumberToObject(out, "page", pg);
+        cJSON_AddNumberToObject(out, "subpage", s_subpage.load());
+        cJSON_AddStringToObject(out, "label", s_page_names[pg]);
+        return out;
+    }
+
+    if (strcmp(op, "tab") == 0) {
+        cJSON *pj = cJSON_GetObjectItem(params, "page");
+        if (!cJSON_IsNumber(pj)) pj = cJSON_GetObjectItem(params, "id");
+        if (!cJSON_IsNumber(pj) || pj->valueint < 0 || pj->valueint >= kPages) {
+            if (err_code) *err_code = "invalid_param";
+            if (err_msg) *err_msg = "page out of range (0..2)";
+            return nullptr;
+        }
+        cJSON *lj = cJSON_GetObjectItem(params, "label");
+        if (!cJSON_IsString(lj)) lj = cJSON_GetObjectItem(params, "name");
+        if (!cJSON_IsString(lj)) lj = cJSON_GetObjectItem(params, "n");
+        if (!cJSON_IsString(lj) || !lj->valuestring || !lj->valuestring[0]) {
+            if (err_code) *err_code = "missing_param";
+            if (err_msg) *err_msg = "label required";
+            return nullptr;
+        }
+        const int pg = pj->valueint;
+        copy_utf8_safe_stk(s_page_names[pg], sizeof(s_page_names[pg]), lj->valuestring);
+        save_tab_nvs(pg, s_page_names[pg]);
+        s_dirty.store(true);
+        cJSON *out = cJSON_CreateObject();
+        if (!out) return nullptr;
+        cJSON_AddBoolToObject(out, "ok", true);
+        cJSON_AddNumberToObject(out, "page", pg);
+        cJSON_AddStringToObject(out, "label", s_page_names[pg]);
+        return out;
+    }
+
+    if (strcmp(op, "refresh") == 0) {
+        s_fetch_req.store(true);
+        s_dirty.store(true);
+        cJSON *out = cJSON_CreateObject();
+        if (!out) return nullptr;
+        cJSON_AddBoolToObject(out, "ok", true);
+        cJSON_AddStringToObject(out, "src", "public_web");
+        cJSON_AddBoolToObject(out, "refresh_queued", true);
+        return out;
+    }
+
+    if (strcmp(op, "add") == 0) {
+        if (s_item_count >= kMaxStocks) {
+            if (err_code) *err_code = "limit_reached";
+            if (err_msg) *err_msg = "max 20 stocks reached";
+            return nullptr;
+        }
         cJSON *sj = cJSON_GetObjectItem(params, "s");
         if (!cJSON_IsString(sj)) sj = cJSON_GetObjectItem(params, "symbol");
         if (!cJSON_IsString(sj) || !sj->valuestring || !sj->valuestring[0]) {
@@ -1548,33 +1970,282 @@ extern "C" cJSON *muse_eink_stocks_patch_json(cJSON *params, const char **err_co
         }
         char norm[16] = {};
         normalize_ticker(sj->valuestring, norm, sizeof(norm));
+        if (!norm[0]) {
+            if (err_code) *err_code = "invalid_param";
+            if (err_msg) *err_msg = "invalid symbol";
+            return nullptr;
+        }
+        cJSON *tj_add = cJSON_GetObjectItem(params, "tab");
+        if (!tj_add) tj_add = cJSON_GetObjectItem(params, "page");
+        int tab = parse_tab_param(tj_add, 0);
+        if (tab < 0 || tab >= kPages) {
+            if (err_code) *err_code = "invalid_param";
+            if (err_msg) *err_msg = "tab must be 0..2 or 大盤|台股|美股";
+            return nullptr;
+        }
+        int max_ord = -10;
+        for (int i = 0; i < s_item_count; ++i) {
+            if ((int)s_slots[i].tab == tab && s_slots[i].order > max_ord) max_ord = s_slots[i].order;
+        }
+        cJSON *ord_j = cJSON_GetObjectItem(params, "order");
+        int16_t ord = cJSON_IsNumber(ord_j) ? (int16_t)ord_j->valueint : (int16_t)(max_ord + 10);
+        cJSON *vis_j = cJSON_GetObjectItem(params, "visible");
+        bool vis = cJSON_IsBool(vis_j) ? cJSON_IsTrue(vis_j) : true;
         cJSON *nj = cJSON_GetObjectItem(params, "n");
         if (!cJSON_IsString(nj)) nj = cJSON_GetObjectItem(params, "name");
-        const char *zh = (cJSON_IsString(nj) && nj->valuestring && nj->valuestring[0]) ? nj->valuestring : lookup_known_name(norm);
-        if (!zh) zh = norm;
-        copy_utf8_safe_stk(s_slots[idx].symbol, sizeof(s_slots[idx].symbol), norm);
-        copy_utf8_safe_stk(s_slots[idx].name, sizeof(s_slots[idx].name), zh);
-        s_slots[idx].valid = false;
-        s_slots[idx].error = false;
-        save_slot_nvs(idx, norm, zh);
+        const char *kn = lookup_known_name(norm);
+        const char *nm = (cJSON_IsString(nj) && nj->valuestring && nj->valuestring[0])
+                             ? nj->valuestring : (kn ? kn : norm);
+        cJSON *note_j = cJSON_GetObjectItem(params, "note");
+        if (!cJSON_IsString(note_j)) note_j = cJSON_GetObjectItem(params, "label");
+
+        StockSlot &st = s_slots[s_item_count++];
+        memset(&st, 0, sizeof(st));
+        st.id = s_next_id++;
+        if (s_next_id == 0) s_next_id = 1;
+        st.tab = (uint8_t)tab;
+        st.order = ord;
+        st.visible = vis;
+        copy_utf8_safe_stk(st.symbol, sizeof(st.symbol), norm);
+        copy_utf8_safe_stk(st.name, sizeof(st.name), nm);
+        if (cJSON_IsString(note_j) && note_j->valuestring) {
+            copy_utf8_safe_stk(st.note, sizeof(st.note), note_j->valuestring);
+        }
+        save_watchlist_nvs_v2();
         s_fetch_req.store(true);
         s_dirty.store(true);
-    } else if (strcmp(op, "clr") == 0 || strcmp(op, "del") == 0) {
-        init_slot_defaults(idx);
-        save_slot_nvs(idx, s_slots[idx].symbol, s_slots[idx].name);
-        s_fetch_req.store(true);
-        s_dirty.store(true);
-    } else {
-        if (err_code) *err_code = "invalid_param";
-        if (err_msg) *err_msg = "op must be set|clr|del";
-        return nullptr;
+
+        cJSON *out = cJSON_CreateObject();
+        if (!out) return nullptr;
+        cJSON_AddBoolToObject(out, "ok", true);
+        cJSON_AddNumberToObject(out, "id", st.id);
+        cJSON_AddStringToObject(out, "s", st.symbol);
+        cJSON_AddStringToObject(out, "n", st.name);
+        cJSON_AddNumberToObject(out, "tab", st.tab);
+        cJSON_AddNumberToObject(out, "order", st.order);
+        cJSON_AddBoolToObject(out, "visible", st.visible);
+        cJSON_AddStringToObject(out, "note", st.note);
+        return out;
     }
 
-    cJSON *out = cJSON_CreateObject();
-    if (!out) return nullptr;
-    cJSON_AddBoolToObject(out, "ok", true);
-    cJSON_AddNumberToObject(out, "i", idx);
-    cJSON_AddStringToObject(out, "s", s_slots[idx].symbol);
-    cJSON_AddStringToObject(out, "n", s_slots[idx].name);
-    return out;
+    if (strcmp(op, "remove") == 0) {
+        int idx = -1;
+        cJSON *id_j = cJSON_GetObjectItem(params, "id");
+        if (cJSON_IsNumber(id_j) && id_j->valueint >= 1) {
+            idx = find_item_idx_by_id((uint16_t)id_j->valueint);
+        } else {
+            cJSON *sj = cJSON_GetObjectItem(params, "s");
+            if (!cJSON_IsString(sj)) sj = cJSON_GetObjectItem(params, "symbol");
+            if (cJSON_IsString(sj) && sj->valuestring && sj->valuestring[0]) {
+                char norm[16] = {};
+                normalize_ticker(sj->valuestring, norm, sizeof(norm));
+                idx = find_item_idx_by_symbol(norm);
+            } else {
+                if (err_code) *err_code = "missing_param";
+                if (err_msg) *err_msg = "remove requires id or s/symbol";
+                return nullptr;
+            }
+        }
+        if (idx < 0) {
+            if (err_code) *err_code = "not_found";
+            if (err_msg) *err_msg = "stock item not found";
+            return nullptr;
+        }
+        uint16_t rem_id = s_slots[idx].id;
+        char rem_sym[16] = {};
+        strlcpy(rem_sym, s_slots[idx].symbol, sizeof(rem_sym));
+        for (int i = idx; i + 1 < s_item_count; ++i) s_slots[i] = s_slots[i + 1];
+        s_item_count--;
+        memset(&s_slots[s_item_count], 0, sizeof(StockSlot));
+        if (s_detail_slot >= s_item_count) s_detail_slot = -1;
+        save_watchlist_nvs_v2();
+        s_dirty.store(true);
+
+        cJSON *out = cJSON_CreateObject();
+        if (!out) return nullptr;
+        cJSON_AddBoolToObject(out, "ok", true);
+        cJSON_AddNumberToObject(out, "removed_id", rem_id);
+        cJSON_AddStringToObject(out, "removed_s", rem_sym);
+        cJSON_AddNumberToObject(out, "count", s_item_count);
+        return out;
+    }
+
+    if (strcmp(op, "clear") == 0) {
+        cJSON *tj = cJSON_GetObjectItem(params, "tab");
+        int removed = 0;
+        if (tj) {
+            int tab = parse_tab_param(tj, -1);
+            if (tab < 0 || tab >= kPages) {
+                if (err_code) *err_code = "invalid_param";
+                if (err_msg) *err_msg = "tab must be 0..2 or 大盤|台股|美股";
+                return nullptr;
+            }
+            int w = 0;
+            for (int r = 0; r < s_item_count; ++r) {
+                if ((int)s_slots[r].tab == tab) {
+                    removed++;
+                } else {
+                    if (w != r) s_slots[w] = s_slots[r];
+                    w++;
+                }
+            }
+            for (int i = w; i < s_item_count; ++i) memset(&s_slots[i], 0, sizeof(StockSlot));
+            s_item_count = w;
+            s_subpage.store(0);
+            s_detail_slot = -1;
+            save_watchlist_nvs_v2();
+            s_dirty.store(true);
+            cJSON *out = cJSON_CreateObject();
+            if (!out) return nullptr;
+            cJSON_AddBoolToObject(out, "ok", true);
+            cJSON_AddNumberToObject(out, "tab", tab);
+            cJSON_AddNumberToObject(out, "removed", removed);
+            cJSON_AddNumberToObject(out, "count", s_item_count);
+            return out;
+        }
+        cJSON *cf = cJSON_GetObjectItem(params, "confirm");
+        if (!cJSON_IsTrue(cf)) {
+            if (err_code) *err_code = "invalid_param";
+            if (err_msg) *err_msg = "clear without tab requires confirm=true";
+            return nullptr;
+        }
+        removed = s_item_count;
+        memset(s_slots, 0, sizeof(s_slots));
+        s_item_count = 0;
+        s_subpage.store(0);
+        s_detail_slot = -1;
+        save_watchlist_nvs_v2();
+        s_dirty.store(true);
+        cJSON *out = cJSON_CreateObject();
+        if (!out) return nullptr;
+        cJSON_AddBoolToObject(out, "ok", true);
+        cJSON_AddNumberToObject(out, "removed", removed);
+        cJSON_AddNumberToObject(out, "count", 0);
+        return out;
+    }
+
+    if (strcmp(op, "replace") == 0) {
+        cJSON *items_j = cJSON_GetObjectItem(params, "items");
+        if (cJSON_IsArray(items_j)) {
+            int n = cJSON_GetArraySize(items_j);
+            if (n > kMaxStocks) n = kMaxStocks;
+            memset(s_slots, 0, sizeof(s_slots));
+            s_item_count = 0;
+            for (int i = 0; i < n; ++i) {
+                cJSON *it = cJSON_GetArrayItem(items_j, i);
+                if (!cJSON_IsObject(it)) continue;
+                cJSON *sj = cJSON_GetObjectItem(it, "s");
+                if (!cJSON_IsString(sj)) sj = cJSON_GetObjectItem(it, "symbol");
+                if (!cJSON_IsString(sj) || !sj->valuestring || !sj->valuestring[0]) continue;
+                char norm[16] = {};
+                normalize_ticker(sj->valuestring, norm, sizeof(norm));
+                if (!norm[0]) continue;
+                int tab = parse_tab_param(cJSON_GetObjectItem(it, "tab"), 0);
+                if (tab < 0 || tab >= kPages) tab = 0;
+                StockSlot &st = s_slots[s_item_count];
+                cJSON *id_j = cJSON_GetObjectItem(it, "id");
+                uint16_t id = (cJSON_IsNumber(id_j) && id_j->valueint >= 1)
+                                  ? (uint16_t)id_j->valueint : s_next_id++;
+                if (id >= s_next_id) s_next_id = (uint16_t)(id + 1);
+                st.id = id;
+                st.tab = (uint8_t)tab;
+                cJSON *ord_j = cJSON_GetObjectItem(it, "order");
+                st.order = cJSON_IsNumber(ord_j) ? (int16_t)ord_j->valueint : (int16_t)(s_item_count * 10);
+                cJSON *vis_j = cJSON_GetObjectItem(it, "visible");
+                st.visible = cJSON_IsBool(vis_j) ? cJSON_IsTrue(vis_j) : true;
+                copy_utf8_safe_stk(st.symbol, sizeof(st.symbol), norm);
+                cJSON *nj = cJSON_GetObjectItem(it, "n");
+                if (!cJSON_IsString(nj)) nj = cJSON_GetObjectItem(it, "name");
+                const char *kn = lookup_known_name(norm);
+                const char *nm = (cJSON_IsString(nj) && nj->valuestring && nj->valuestring[0])
+                                     ? nj->valuestring : (kn ? kn : norm);
+                copy_utf8_safe_stk(st.name, sizeof(st.name), nm);
+                cJSON *note_j = cJSON_GetObjectItem(it, "note");
+                if (cJSON_IsString(note_j) && note_j->valuestring) {
+                    copy_utf8_safe_stk(st.note, sizeof(st.note), note_j->valuestring);
+                }
+                s_item_count++;
+            }
+            s_subpage.store(0);
+            s_detail_slot = -1;
+            save_watchlist_nvs_v2();
+            s_fetch_req.store(true);
+            s_dirty.store(true);
+            cJSON *out = cJSON_CreateObject();
+            if (!out) return nullptr;
+            cJSON_AddBoolToObject(out, "ok", true);
+            cJSON_AddNumberToObject(out, "count", s_item_count);
+            return out;
+        }
+        /* Single-item replace by id */
+        cJSON *id_j = cJSON_GetObjectItem(params, "id");
+        if (!cJSON_IsNumber(id_j) || id_j->valueint < 1) {
+            if (err_code) *err_code = "missing_param";
+            if (err_msg) *err_msg = "replace requires items[] or id";
+            return nullptr;
+        }
+        int idx = find_item_idx_by_id((uint16_t)id_j->valueint);
+        if (idx < 0) {
+            if (err_code) *err_code = "not_found";
+            if (err_msg) *err_msg = "stock item not found";
+            return nullptr;
+        }
+        StockSlot &st = s_slots[idx];
+        cJSON *sj = cJSON_GetObjectItem(params, "s");
+        if (!cJSON_IsString(sj)) sj = cJSON_GetObjectItem(params, "symbol");
+        if (cJSON_IsString(sj) && sj->valuestring && sj->valuestring[0]) {
+            char norm[16] = {};
+            normalize_ticker(sj->valuestring, norm, sizeof(norm));
+            if (norm[0] && strcmp(norm, st.symbol) != 0) {
+                copy_utf8_safe_stk(st.symbol, sizeof(st.symbol), norm);
+                reset_quote_fields(st);
+                const char *kn = lookup_known_name(norm);
+                if (kn) copy_utf8_safe_stk(st.name, sizeof(st.name), kn);
+            }
+        }
+        cJSON *nj = cJSON_GetObjectItem(params, "n");
+        if (!cJSON_IsString(nj)) nj = cJSON_GetObjectItem(params, "name");
+        if (cJSON_IsString(nj) && nj->valuestring && nj->valuestring[0]) {
+            copy_utf8_safe_stk(st.name, sizeof(st.name), nj->valuestring);
+        }
+        cJSON *tj = cJSON_GetObjectItem(params, "tab");
+        if (!tj) tj = cJSON_GetObjectItem(params, "page");
+        if (tj && !cJSON_IsNull(tj)) {
+            int tab = parse_tab_param(tj, -1);
+            if (tab < 0 || tab >= kPages) {
+                if (err_code) *err_code = "invalid_param";
+                if (err_msg) *err_msg = "tab must be 0..2 or 大盤|台股|美股";
+                return nullptr;
+            }
+            st.tab = (uint8_t)tab;
+        }
+        cJSON *ord_j = cJSON_GetObjectItem(params, "order");
+        if (cJSON_IsNumber(ord_j)) st.order = (int16_t)ord_j->valueint;
+        cJSON *vis_j = cJSON_GetObjectItem(params, "visible");
+        if (cJSON_IsBool(vis_j)) st.visible = cJSON_IsTrue(vis_j);
+        cJSON *note_j = cJSON_GetObjectItem(params, "note");
+        if (!cJSON_IsString(note_j)) note_j = cJSON_GetObjectItem(params, "label");
+        if (cJSON_IsString(note_j) && note_j->valuestring) {
+            copy_utf8_safe_stk(st.note, sizeof(st.note), note_j->valuestring);
+        }
+        save_watchlist_nvs_v2();
+        s_fetch_req.store(true);
+        s_dirty.store(true);
+
+        cJSON *out = cJSON_CreateObject();
+        if (!out) return nullptr;
+        cJSON_AddBoolToObject(out, "ok", true);
+        cJSON_AddNumberToObject(out, "id", st.id);
+        cJSON_AddStringToObject(out, "s", st.symbol);
+        cJSON_AddStringToObject(out, "n", st.name);
+        cJSON_AddNumberToObject(out, "tab", st.tab);
+        cJSON_AddNumberToObject(out, "order", st.order);
+        cJSON_AddBoolToObject(out, "visible", st.visible);
+        cJSON_AddStringToObject(out, "note", st.note);
+        return out;
+    }
+
+    if (err_code) *err_code = "invalid_param";
+    if (err_msg) *err_msg = "op must be add|remove|clear|replace|tab|page|refresh";
+    return nullptr;
 }

@@ -294,8 +294,7 @@ static char s_ui_raw[16]    = "down";
 static char s_ui_status[48] = "boot";
 
 static void ui_set_status(const char *s) {
-    strncpy(s_ui_status, s, sizeof(s_ui_status) - 1);
-    s_ui_status[sizeof(s_ui_status) - 1] = '\0';
+    strlcpy(s_ui_status, s ? s : "", sizeof(s_ui_status));
 }
 
 static void ui_set_wifi(const char *ssid) {
@@ -320,8 +319,7 @@ static void ui_set_vm(const char *name) {
 }
 
 static void ui_set_ble(const char *s) {
-    strncpy(s_ui_ble, s, sizeof(s_ui_ble) - 1);
-    s_ui_ble[sizeof(s_ui_ble) - 1] = '\0';
+    strlcpy(s_ui_ble, s ? s : "", sizeof(s_ui_ble));
 }
 
 static void setup_stage_set(const char *stage) {
@@ -4429,8 +4427,9 @@ static cJSON *sticky_handle_p12(const char *command, cJSON *params) {
         return sticky_ok_payload(res);
     }
     if (strcmp(command, "stocks.ls") == 0) {
-        cJSON *res = muse_eink_stocks_ls_json();
-        if (!res) return command_error("unavailable", "stocks ls failed");
+        const char *ecode = NULL, *emsg = NULL;
+        cJSON *res = muse_eink_stocks_ls_json(params, &ecode, &emsg);
+        if (!res) return command_error(ecode ? ecode : "unavailable", emsg ? emsg : "stocks ls failed");
         return sticky_ok_payload(res);
     }
     if (strcmp(command, "stocks.patch") == 0) {
@@ -4534,7 +4533,8 @@ static cJSON *on_ws_command(
         strcmp(command, "dict.op") == 0 || strcmp(command, "audio.play") == 0 ||
         strcmp(command, "display.ctrl") == 0 || strcmp(command, "device.ctrl") == 0 ||
         strcmp(command, "config.op") == 0 || strcmp(command, "backup.op") == 0 ||
-        strcmp(command, "sensors.op") == 0 || strcmp(command, "ha.op") == 0) {
+        strcmp(command, "sensors.op") == 0 || strcmp(command, "ha.op") == 0 ||
+        strcmp(command, "stocks.op") == 0 || strcmp(command, "notes.op") == 0) {
         cJSON *act_item = params ? cJSON_GetObjectItem(params, "action") : NULL;
         const char *act = (cJSON_IsString(act_item) && act_item->valuestring && act_item->valuestring[0])
                               ? act_item->valuestring
@@ -4594,6 +4594,16 @@ static cJSON *on_ws_command(
                 return command_error("invalid_param", "ha.op requires action=list|control");
             }
             snprintf(sticky_op_buf, sizeof(sticky_op_buf), "ha.%s", act);
+        } else if (strcmp(command, "stocks.op") == 0) {
+            if (!act || (strcmp(act, "ls") != 0 && strcmp(act, "patch") != 0)) {
+                return command_error("invalid_param", "stocks.op requires action=ls|patch");
+            }
+            snprintf(sticky_op_buf, sizeof(sticky_op_buf), "stocks.%s", act);
+        } else if (strcmp(command, "notes.op") == 0) {
+            if (!act || (strcmp(act, "ls") != 0 && strcmp(act, "get") != 0 && strcmp(act, "patch") != 0)) {
+                return command_error("invalid_param", "notes.op requires action=ls|get|patch");
+            }
+            snprintf(sticky_op_buf, sizeof(sticky_op_buf), "notes.%s", act);
         } else if (strcmp(command, "sensors.op") == 0) {
             if (!act || (strcmp(act, "history") != 0 && strcmp(act, "config") != 0)) {
                 return command_error("invalid_param", "sensors.op requires action=history|config");
@@ -4653,7 +4663,7 @@ static cJSON *on_ws_command(
         draw_url_ctx_t *ctx = calloc(1, sizeof(*ctx));
         if (!ctx) return command_error("out_of_memory", "failed to allocate");
         ctx->session_generation = session_generation;
-        strncpy(ctx->request_id, request_id, sizeof(ctx->request_id) - 1);
+        strlcpy(ctx->request_id, request_id ? request_id : "", sizeof(ctx->request_id));
         const char *code, *message;
         int top = cJSON_IsNumber(row) ? row->valueint : IMAGE_FETCH_DEFAULT_ROW;
         bool started;
@@ -4701,7 +4711,7 @@ static cJSON *on_ws_command(
         watcher_camera_task_args_t *args = calloc(1, sizeof(*args));
         if (!args) return command_error("out_of_memory", "failed to allocate camera request");
         args->session_generation = session_generation;
-        strncpy(args->request_id, request_id, sizeof(args->request_id) - 1);
+        strlcpy(args->request_id, request_id ? request_id : "", sizeof(args->request_id));
         if (xTaskCreateWithCaps(watcher_camera_capture_task, "camera_capture", 8192,
                                 args, 4, NULL, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
             free(args);
@@ -4781,7 +4791,7 @@ static cJSON *on_ws_command(
             return command_error("out_of_memory", "failed to allocate");
         }
         args->session_generation = session_generation;
-        strncpy(args->request_id, request_id, sizeof(args->request_id) - 1);
+        strlcpy(args->request_id, request_id ? request_id : "", sizeof(args->request_id));
         args->params = params ? cJSON_Duplicate(params, 1) : NULL;
         if (!start_discover_task(args)) {
             if (args->params) cJSON_Delete(args->params);

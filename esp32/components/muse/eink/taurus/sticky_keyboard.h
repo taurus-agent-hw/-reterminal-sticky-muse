@@ -813,6 +813,7 @@ class AdaptiveKeyboard {
   }
 
   void setLayer(Layer next) {
+    if (next == Layer::Handwriting && !allowHandwriting_) return;
     if (layer_ == next) return;
     if (next != Layer::Symbols) lastTextLayer_ = next;
     layer_ = next;
@@ -844,6 +845,7 @@ class AdaptiveKeyboard {
   bool allowHandwriting() const { return allowHandwriting_; }
   bool isHwFullscreen() const { return hwFullscreen_; }
   void setHwFullscreen(bool on) {
+    if (on && (!allowHandwriting_ || layer_ != Layer::Handwriting)) return;
     if (hwFullscreen_ == on) return;
     hwFullscreen_ = on;
     layout_ = computeLayout(layout_.screenW, layout_.screenH, layer_, pStyle_, hwFullscreen_);
@@ -871,6 +873,7 @@ class AdaptiveKeyboard {
   void togglePortraitZhuyinStyle() {
     pStyle_ = PortraitZhuyinStyle::Full11Col;
     activeGroupIdx_ = -1;
+    if (layer_ != Layer::Zhuyin) return;
     layout_ = computeLayout(layout_.screenW, layout_.screenH, layer_, pStyle_, hwFullscreen_);
     dirty_.invalidate(layout_.keyboardArea.x, layout_.keyboardArea.y, layout_.keyboardArea.w, layout_.keyboardArea.h,
                       layout_.screenW, layout_.screenH);
@@ -1072,7 +1075,7 @@ class AdaptiveKeyboard {
     invalidateTypingStripOnly();
   }
 
-  void setShift(bool on) { shift_ = on; }
+  void setShift(bool on) { if (on && layer_ != Layer::English) return; shift_ = on; }
   bool isShift() const { return shift_; }
   Layer layer() const { return layer_; }
   PortraitZhuyinStyle portraitStyle() const { return pStyle_; }
@@ -1108,7 +1111,12 @@ class AdaptiveKeyboard {
     triggerBeep();
   }
   void setCandExpanded(bool on) {
-    candExpanded_ = on && (candCount_ > 0u);
+    const bool next = on && (candCount_ > 0u);
+    if (next == candExpanded_ && (!next || candExpandPage_ == 0u)) {
+      candExpandPage_ = 0u;
+      return;
+    }
+    candExpanded_ = next;
     candExpandPage_ = 0u;
     dirty_.invalidate(layout_.keyboardArea.x, layout_.keyboardArea.y, layout_.keyboardArea.w, layout_.keyboardArea.h,
                       layout_.screenW, layout_.screenH);

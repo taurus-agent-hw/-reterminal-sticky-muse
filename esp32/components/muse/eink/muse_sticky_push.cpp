@@ -1170,19 +1170,24 @@ extern "C" bool sticky_normalize_muse_path(const char *raw_path, char *out_path,
         if ((unsigned char)*q < 0x20) return false;
     }
     const char *p = raw_path;
+    int nw = -1;
     if (strncmp(p, "/sdcard/", 8) == 0 || strcmp(p, "/sdcard") == 0 ||
         strncmp(p, "/storage/", 9) == 0 || strcmp(p, "/storage") == 0) {
-        snprintf(out_path, out_cap, "%s", p);
+        nw = snprintf(out_path, out_cap, "%s", p);
     } else if (strncmp(p, "sdcard/", 7) == 0 || strcmp(p, "sdcard") == 0 ||
                strncmp(p, "storage/", 8) == 0 || strcmp(p, "storage") == 0) {
-        snprintf(out_path, out_cap, "/%s", p);
+        nw = snprintf(out_path, out_cap, "/%s", p);
     } else if (strncmp(p, "/muse/", 6) == 0 || strcmp(p, "/muse") == 0) {
-        snprintf(out_path, out_cap, "/sdcard%s", p);
+        nw = snprintf(out_path, out_cap, "/sdcard%s", p);
     } else {
         while (*p == '/') p++;
-        snprintf(out_path, out_cap, "/sdcard/muse/%s", p);
+        nw = snprintf(out_path, out_cap, "/sdcard/muse/%s", p);
     }
-    size_t len = strlen(out_path);
+    if (nw < 0 || (size_t)nw >= out_cap) {
+        out_path[0] = '\0';
+        return false;
+    }
+    size_t len = (size_t)nw;
     while (len > 1 && out_path[len - 1] == '/') {
         out_path[--len] = '\0';
     }
@@ -1328,7 +1333,10 @@ extern "C" cJSON *sticky_files_read_b64(const char *path, int64_t offset, size_t
     struct stat st_in{};
     if (stat(norm, &st_in) == 0 && S_ISDIR(st_in.st_mode)) {
         size_t nl = strlen(norm);
-        snprintf(norm + nl, sizeof(norm) - nl, "/backup.json");
+        if (nl >= sizeof(norm) || snprintf(norm + nl, sizeof(norm) - nl, "/backup.json") >= (int)(sizeof(norm) - nl)) {
+            if (err_code) *err_code = "invalid_params";
+            return nullptr;
+        }
     }
     FILE *fp = fopen(norm, "rb");
     if (!fp) {
@@ -1664,6 +1672,8 @@ static void prune_old_backup_bundles(const char *backup_root, int keep_max)
     }
 }
 
+extern "C" cJSON *muse_eink_stocks_ls_json(cJSON *params, const char **err_code, const char **err_msg);
+extern "C" cJSON *muse_eink_stocks_patch_json(cJSON *params, const char **err_code, const char **err_msg);
 extern "C" cJSON *sticky_backup_export_json(const char **err_code)
 {
     struct stat st{};
@@ -1687,7 +1697,11 @@ extern "C" cJSON *sticky_backup_export_json(const char **err_code)
     }
 
     cJSON *bk = cJSON_CreateObject();
-    char fw_ver[40] = "v2.9.54";
+    if (!bk) {
+        if (err_code) *err_code = "out_of_memory";
+        return nullptr;
+    }
+    char fw_ver[40] = "v2.9.103";
 #ifdef ESP_PLATFORM
     const esp_app_desc_t *app_desc = esp_app_get_description();
     if (app_desc && app_desc->version[0]) {
@@ -1740,6 +1754,8 @@ extern "C" cJSON *sticky_backup_export_json(const char **err_code)
     if (imgs_out) cJSON_AddItemToObject(bk, "images", imgs_out);
     cJSON *notes_ls = muse_eink_notes_ls_json();
     if (notes_ls) cJSON_AddItemToObject(bk, "notes", notes_ls);
+    cJSON *stocks_ls = muse_eink_stocks_ls_json(nullptr, nullptr, nullptr);
+    if (stocks_ls) cJSON_AddItemToObject(bk, "stocks", stocks_ls);
     /* P2 #10: export non-secret HA slot bindings (no ha_token / ha_url) */
     {
         nvs_handle_t hah = 0;
@@ -1876,13 +1892,19 @@ extern "C" bool sticky_backup_import(const char *path, const char **err_code)
             int dn = cJSON_GetArraySize(dict_j);
             for (int i = 0; i < dn; i++) {
                 cJSON *it = cJSON_GetArrayItem(dict_j, i);
+                if (!cJSON_IsObject(it)) continue;
                 cJSON *w = cJSON_GetObjectItem(it, "word");
                 cJSON *f = cJSON_GetObjectItem(it, "freq");
                 if (cJSON_IsString(w) && w->valuestring && w->valuestring[0]) {
                     int freq = cJSON_IsNumber(f) ? f->valueint : 1;
+                    size_t prev_pos = pos;
                     int added = snprintf(csv + pos, 2048 - pos, "%s%s,%d", pos ? ";" : "", w->valuestring, freq);
-                    if (added > 0 && pos + (size_t)added < 2048) pos += (size_t)added;
-                    else break;
+                    if (added > 0 && pos + (size_t)added < 2048) {
+                        pos += (size_t)added;
+                    } else {
+                        csv[prev_pos] = '\0';
+                        break;
+                    }
                 }
             }
             if (save_ctx_csv(csv)) muse_eink_taurus_reload_dict();
@@ -1915,6 +1937,76 @@ extern "C" bool sticky_backup_import(const char *path, const char **err_code)
                 if (cJSON_IsString(m_j) && m_j->valuestring) cJSON_AddStringToObject(req, "m", m_j->valuestring);
                 if (cJSON_IsString(b_j) && b_j->valuestring) cJSON_AddStringToObject(req, "b", b_j->valuestring);
                 cJSON *pr = muse_eink_notes_patch_json(req, nullptr, nullptr);
+                if (pr) cJSON_Delete(pr);
+                cJSON_Delete(req);
+            }
+        }
+    }
+    cJSON *stocks_j = cJSON_GetObjectItem(bk, "stocks");
+    if (cJSON_IsObject(stocks_j)) {
+        cJSON *tabs = cJSON_GetObjectItem(stocks_j, "tabs");
+        if (cJSON_IsArray(tabs)) {
+            int nt = cJSON_GetArraySize(tabs);
+            for (int i = 0; i < nt && i < 3; ++i) {
+                cJSON *lbl = cJSON_GetArrayItem(tabs, i);
+                if (cJSON_IsString(lbl) && lbl->valuestring && lbl->valuestring[0]) {
+                    cJSON *req = cJSON_CreateObject();
+                    if (req) {
+                        cJSON_AddStringToObject(req, "op", "tab");
+                        cJSON_AddNumberToObject(req, "page", i);
+                        cJSON_AddStringToObject(req, "label", lbl->valuestring);
+                        cJSON *pr = muse_eink_stocks_patch_json(req, nullptr, nullptr);
+                        if (pr) cJSON_Delete(pr);
+                        cJSON_Delete(req);
+                    }
+                }
+            }
+        }
+        cJSON *srows = cJSON_GetObjectItem(stocks_j, "r");
+        if (cJSON_IsArray(srows)) {
+            cJSON *req = cJSON_CreateObject();
+            cJSON *items = cJSON_CreateArray();
+            if (req && items) {
+                cJSON_AddStringToObject(req, "op", "replace");
+                int ns = cJSON_GetArraySize(srows);
+                for (int i = 0; i < ns && i < 20; ++i) {
+                    cJSON *row = cJSON_GetArrayItem(srows, i);
+                    if (!cJSON_IsArray(row) || cJSON_GetArraySize(row) < 6) continue;
+                    cJSON *id_j = cJSON_GetArrayItem(row, 0);
+                    cJSON *sym_j = cJSON_GetArrayItem(row, 1);
+                    cJSON *name_j = cJSON_GetArrayItem(row, 2);
+                    cJSON *tab_j = cJSON_GetArrayItem(row, 3);
+                    cJSON *ord_j = cJSON_GetArrayItem(row, 4);
+                    cJSON *vis_j = cJSON_GetArrayItem(row, 5);
+                    cJSON *note_j = (cJSON_GetArraySize(row) >= 7) ? cJSON_GetArrayItem(row, 6) : nullptr;
+                    if (!cJSON_IsString(sym_j) || !sym_j->valuestring || !sym_j->valuestring[0]) continue;
+                    cJSON *it = cJSON_CreateObject();
+                    if (!it) continue;
+                    if (cJSON_IsNumber(id_j)) cJSON_AddNumberToObject(it, "id", id_j->valueint);
+                    cJSON_AddStringToObject(it, "s", sym_j->valuestring);
+                    if (cJSON_IsString(name_j) && name_j->valuestring) cJSON_AddStringToObject(it, "n", name_j->valuestring);
+                    if (cJSON_IsNumber(tab_j)) cJSON_AddNumberToObject(it, "tab", tab_j->valueint);
+                    if (cJSON_IsNumber(ord_j)) cJSON_AddNumberToObject(it, "order", ord_j->valueint);
+                    if (cJSON_IsBool(vis_j)) cJSON_AddBoolToObject(it, "visible", cJSON_IsTrue(vis_j));
+                    if (cJSON_IsString(note_j) && note_j->valuestring) cJSON_AddStringToObject(it, "note", note_j->valuestring);
+                    cJSON_AddItemToArray(items, it);
+                }
+                cJSON_AddItemToObject(req, "items", items);
+                cJSON *pr = muse_eink_stocks_patch_json(req, nullptr, nullptr);
+                if (pr) cJSON_Delete(pr);
+                cJSON_Delete(req);
+            } else {
+                if (req) cJSON_Delete(req);
+                if (items) cJSON_Delete(items);
+            }
+        }
+        cJSON *pg_j = cJSON_GetObjectItem(stocks_j, "page");
+        if (cJSON_IsNumber(pg_j) && pg_j->valueint >= 0 && pg_j->valueint < 3) {
+            cJSON *req = cJSON_CreateObject();
+            if (req) {
+                cJSON_AddStringToObject(req, "op", "page");
+                cJSON_AddNumberToObject(req, "page", pg_j->valueint);
+                cJSON *pr = muse_eink_stocks_patch_json(req, nullptr, nullptr);
                 if (pr) cJSON_Delete(pr);
                 cJSON_Delete(req);
             }

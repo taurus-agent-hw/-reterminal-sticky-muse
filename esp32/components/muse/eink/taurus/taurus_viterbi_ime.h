@@ -470,6 +470,7 @@ class TaurusViterbiIme {
     size_t pos = 0;
     for (int s = segCount - 1; s >= 0; --s) {
       const char* txt = entryText(entries_[segs[s]]);
+      if (!txt || !txt[0]) continue;
       size_t slen = std::strlen(txt);
       if (pos + slen + 1 >= outCap) break;
       std::memcpy(outUtf8 + pos, txt, slen);
@@ -484,7 +485,7 @@ class TaurusViterbiIme {
   int collectCandidates(const uint16_t* sylCodes, int nSyls, uint16_t prevUcs2,
                         char outCands[][48], int maxCands,
                         WordBoostFn boostFn = nullptr, void* boostCtx = nullptr) const {
-    if (!isLoaded() || !sylCodes || nSyls <= 0 || maxCands <= 0) return 0;
+    if (!isLoaded() || !sylCodes || !outCands || nSyls <= 0 || maxCands <= 0) return 0;
     int count = 0;
 
     auto copyUtf8Safe = [](char* dst, size_t cap, const char* src) {
@@ -544,14 +545,14 @@ class TaurusViterbiIme {
           if (qt != 0) sc += (qt == et) ? 300 : -350;
         }
         const char* txt = entryText(e);
+        if (!txt || !txt[0]) continue;
         if (prevUcs2 != 0) {
           uint16_t fc = firstUtf8Ucs2(txt);
           if (fc != 0) sc += static_cast<int32_t>(lookupBigram(prevUcs2, fc)) * 2;
         }
-        if (boostFn && txt && txt[0]) {
+        if (boostFn) {
           sc += boostFn(txt, boostCtx);
         }
-        if (!txt || !txt[0]) continue;
         bool dup = false;
         for (int p = 0; p < poolN; ++p) {
           if (std::strcmp(pool[p].txt, txt) == 0) {

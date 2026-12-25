@@ -6,6 +6,8 @@
 #include "muse_eink_games.h"
 #include "muse_eink_stocks.h"
 #include "muse_eink_ha.h"
+#include "muse_eink_tuner.h"
+#include "taurus/muse_photo_clock_core.h"
 #include "muse_eink_weather.h"
 #include "muse_eink_notes.h"
 #include "muse_eink_pomodoro.h"
@@ -13,6 +15,9 @@
 #include "muse_eink_taurus_chat.h"
 #include "muse_eink_priv.h"
 #include "muse_sticky_push.h"
+extern "C" {
+#include "sticky_env_rtc.h"
+}
 #include "muse_clock.h"
 #include <ctime>
 
@@ -45,6 +50,9 @@ static bool s_album_open = false;
 static int s_album_count = 0;
 static int s_album_page = 0;
 static int s_album_detail = -1;
+static int s_delete_confirm_idx = -1;
+static int64_t s_delete_confirm_until_us = 0;
+static uint8_t s_album_clock_style = 1;  /* 0=無時鐘, 1=指針時鐘, 2=數位時鐘 */
 static char s_album_paths[kAlbumMax][96] = {};
 static int64_t s_album_ts[kAlbumMax] = {};
 
@@ -57,6 +65,8 @@ static void album_reload(void)
     if (s_album_page >= total_pages) s_album_page = total_pages - 1;
     if (s_album_page < 0) s_album_page = 0;
     if (s_album_detail >= s_album_count) s_album_detail = -1;
+    s_delete_confirm_idx = -1;
+    s_delete_confirm_until_us = 0;
 }
 
 static void draw_g4_scaled(freeink::ui::DisplayTarget *t, const char *path, int dx, int dy, int dw, int dh)
@@ -153,7 +163,7 @@ static void format_short_ts(int64_t ts, int idx, char *out, size_t cap)
     }
 }
 
-static constexpr int kAppCount = 11;
+static constexpr int kAppCount = 12;
 static constexpr int kGridSlots = 12;
 
 struct AppTile {
@@ -173,6 +183,7 @@ static constexpr AppTile kApps[kAppCount] = {
     {"對話紀錄", false},
     {"設定",   false},
     {"家電",   false},
+    {"吉他調音", false},
 };
 
 static esp_err_t write_otadata_direct(const esp_partition_t *part)
@@ -370,6 +381,14 @@ static void draw_app_icon(freeink::ui::DisplayTarget *t, int idx, int cx, int cy
         draw_line_thick(t, cx, cy - 20, cx + 20, cy - 2, 3);
         t->stroke(Rect{(int16_t)(cx - 15), (int16_t)(cy - 2), 30, 20}, ink, 3, 4);
         draw_circle_outline(t, cx, cy + 8, 5, 3);
+    } else if (idx == 11) {
+        /* Guitar Tuner (Tuning Fork / Pick Outline) */
+        draw_line_thick(t, cx - 8, cy - 20, cx - 8, cy - 1, 3);
+        draw_line_thick(t, cx + 8, cy - 20, cx + 8, cy - 1, 3);
+        draw_line_thick(t, cx - 8, cy - 1, cx, cy + 6, 3);
+        draw_line_thick(t, cx + 8, cy - 1, cx, cy + 6, 3);
+        draw_line_thick(t, cx, cy + 6, cx, cy + 20, 3);
+        draw_circle_outline(t, cx, cy - 11, 3, 2);
     }
 }
 
@@ -401,6 +420,8 @@ void toolbox_open(void)
     s_open = true;
     s_album_open = false;
     s_album_detail = -1;
+    s_delete_confirm_idx = -1;
+    s_delete_confirm_until_us = 0;
     s_switching_ota2 = false;
     s_notice[0] = '\0';
     navigation_changed();
@@ -412,6 +433,8 @@ void toolbox_close(void)
     s_open = false;
     s_album_open = false;
     s_album_detail = -1;
+    s_delete_confirm_idx = -1;
+    s_delete_confirm_until_us = 0;
     s_switching_ota2 = false;
     navigation_changed();
     request_draw();
@@ -497,8 +520,10 @@ void toolbox_screen(Screen &frame)
         if (s_album_detail >= 0 && s_album_detail < s_album_count) {
             draw_text_centered(W / 2, 16, FONT_M28, "圖片預覽");
             char ts_buf[32];
+            char cap_buf[64];
             format_short_ts(s_album_ts[s_album_detail], s_album_detail, ts_buf, sizeof(ts_buf));
-            draw_text(W - 130, 24, FONT_M16, ts_buf);
+            muse_photo_clock::formatPortraitAlbumCaption(ts_buf, "", cap_buf, sizeof(cap_buf));
+            draw_text(W - 130, 24, FONT_M16, cap_buf);
 
             const int img_top = kHeaderH + 14;
             const int btn_h = 54;
@@ -527,9 +552,16 @@ void toolbox_screen(Screen &frame)
             const char *labels[3] = {"全螢幕檢視", "設為休眠圖", "刪除圖片"};
             for (int b = 0; b < 3; ++b) {
                 const int bx = 16 + b * (bw + gap);
-                t->stroke(Rect{(int16_t)bx, (int16_t)btn_y, (int16_t)bw, (int16_t)btn_h},
-                          Paint::solid(Color::Black), 2, 6);
-                draw_text_centered(bx + bw / 2, btn_y + 15, FONT_M16, labels[b]);
+                const bool armed_del = (b == 2 && s_delete_confirm_idx == s_album_detail);
+                if (armed_del) {
+                    t->fill(Rect{(int16_t)bx, (int16_t)btn_y, (int16_t)bw, (int16_t)btn_h},
+                            Paint::solid(Color::Black), 6);
+                    draw_text_centered(bx + bw / 2, btn_y + 15, FONT_M16, "確認刪除?", Color::White);
+                } else {
+                    t->stroke(Rect{(int16_t)bx, (int16_t)btn_y, (int16_t)bw, (int16_t)btn_h},
+                              Paint::solid(Color::Black), 2, 6);
+                    draw_text_centered(bx + bw / 2, btn_y + 15, FONT_M16, labels[b]);
+                }
             }
             return;
         }
@@ -576,9 +608,13 @@ void toolbox_screen(Screen &frame)
         if (s_album_page > 0) {
             draw_text(20, fy + 16, FONT_M20, "< 上一頁");
         }
-        char pg_buf[48];
-        snprintf(pg_buf, sizeof(pg_buf), "第 %d / %d 頁", s_album_page + 1, total_pages);
-        draw_text_centered(W / 2, fy + 18, FONT_M16, pg_buf);
+        if (s_notice[0]) {
+            draw_text_centered(W / 2, fy + 18, FONT_M16, s_notice);
+        } else {
+            char pg_buf[48];
+            snprintf(pg_buf, sizeof(pg_buf), "第 %d / %d 頁", s_album_page + 1, total_pages);
+            draw_text_centered(W / 2, fy + 18, FONT_M16, pg_buf);
+        }
         if (s_album_page + 1 < total_pages) {
             draw_text(W - 110, fy + 16, FONT_M20, "下一頁 >");
         }
@@ -652,8 +688,12 @@ bool toolbox_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us
         if (y <= kHeaderH + 10 && x <= 144) {
             if (s_album_detail >= 0) {
                 s_album_detail = -1;
+                s_delete_confirm_idx = -1;
+                s_delete_confirm_until_us = 0;
             } else {
                 s_album_open = false;
+                s_delete_confirm_idx = -1;
+                s_delete_confirm_until_us = 0;
             }
             request_draw();
             return true;
@@ -668,6 +708,8 @@ bool toolbox_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us
                     const int bx = 16 + b * (bw + gap);
                     if (x >= bx && x <= bx + bw) {
                         if (b == 0) {
+                            s_delete_confirm_idx = -1;
+                            s_delete_confirm_until_us = 0;
                             char path_copy[96];
                             snprintf(path_copy, sizeof(path_copy), "%s", s_album_paths[s_album_detail]);
                             s_album_open = false;
@@ -675,21 +717,34 @@ bool toolbox_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us
                             s_open = false;
                             muse_eink_show_saved_g4(path_copy);
                         } else if (b == 1) {
+                            s_delete_confirm_idx = -1;
+                            s_delete_confirm_until_us = 0;
                             bool ok = sticky_push_pin_wallpaper_file(s_album_paths[s_album_detail]);
                             snprintf(s_notice, sizeof(s_notice), "%s",
                                      ok ? "已設為休眠圖片" : "設定休眠圖片失敗");
                             s_notice_until_us = esp_timer_get_time() + 3000000LL;
                             request_draw();
                         } else if (b == 2) {
-                            bool ok = sticky_push_delete_image(s_album_paths[s_album_detail]);
-                            if (ok) {
-                                s_album_detail = -1;
-                                album_reload();
+                            const int64_t now_t = esp_timer_get_time();
+                            if (s_delete_confirm_idx != s_album_detail || now_t > s_delete_confirm_until_us) {
+                                s_delete_confirm_idx = s_album_detail;
+                                s_delete_confirm_until_us = now_t + 4000000LL;
+                                snprintf(s_notice, sizeof(s_notice), "再按一次刪除圖片（4 秒內）");
+                                s_notice_until_us = s_delete_confirm_until_us;
+                                request_draw();
+                            } else {
+                                s_delete_confirm_idx = -1;
+                                s_delete_confirm_until_us = 0;
+                                bool ok = sticky_push_delete_image(s_album_paths[s_album_detail]);
+                                if (ok) {
+                                    s_album_detail = -1;
+                                    album_reload();
+                                }
+                                snprintf(s_notice, sizeof(s_notice), "%s",
+                                         ok ? "已刪除圖片" : "刪除圖片失敗");
+                                s_notice_until_us = esp_timer_get_time() + 2500000LL;
+                                request_draw();
                             }
-                            snprintf(s_notice, sizeof(s_notice), "%s",
-                                     ok ? "已刪除圖片" : "刪除圖片失敗");
-                            s_notice_until_us = esp_timer_get_time() + 2500000LL;
-                            request_draw();
                         }
                         return true;
                     }
@@ -771,6 +826,9 @@ bool toolbox_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us
             } else if (i == 10) {
                 s_open = false;
                 ha_open();
+            } else if (i == 11) {
+                s_open = false;
+                tuner_open();
             }
             return true;
         }
@@ -816,11 +874,18 @@ bool toolbox_tick(void)
         s_notice_until_us = esp_timer_get_time() + 3500000LL;
         return true;
     }
-    if (s_notice[0] && esp_timer_get_time() >= s_notice_until_us) {
-        s_notice[0] = '\0';
-        return true;
+    bool dirty = false;
+    const int64_t now_t = esp_timer_get_time();
+    if (s_delete_confirm_idx >= 0 && now_t >= s_delete_confirm_until_us) {
+        s_delete_confirm_idx = -1;
+        s_delete_confirm_until_us = 0;
+        dirty = true;
     }
-    return false;
+    if (s_notice[0] && now_t >= s_notice_until_us) {
+        s_notice[0] = '\0';
+        dirty = true;
+    }
+    return dirty;
 }
 
 }  // namespace muse_eink

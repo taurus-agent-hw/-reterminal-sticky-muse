@@ -111,6 +111,7 @@ enum : ActionId {
     ACT_SLEEP_CHOICE,
     ACT_SLEEP_NOW,
     ACT_STICKY_DS_MODE,
+    ACT_STICKY_DS_STYLE,
     ACT_STICKY_DS_CADENCE,
     ACT_STICKY_DS_SYNC_MODE,
     ACT_STICKY_PUSH_WAKE,
@@ -766,6 +767,11 @@ static void on_action(const ActionEvent &e, void *)
     case ACT_GAIN: g_app->clearTapFlash(); muse_settings_set_mic_gain(e.value * 3); break;
     case ACT_SLEEP_CHOICE: g_app->clearTapFlash(); muse_settings_set_sleep_s(SLEEP_CHOICES[e.value]); break;
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
+    case ACT_STICKY_DS_STYLE:
+        g_app->clearTapFlash();
+        sticky_cycle_ds_style();
+        show(SLEEP);
+        break;
     case ACT_STICKY_DS_MODE:
         sticky_cycle_ds_mode();
         request_draw();
@@ -1368,6 +1374,7 @@ static void page_sleep(Column &c)
     }
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
     note(c, "第二階段（深度睡眠）：進入待機後僅電池供電時生效");
+    row(c, nullptr, "休眠畫面樣式", sticky_ds_style_label(sticky_get_ds_style()), ACT_STICKY_DS_STYLE);
     row(c, nullptr, "深眠時鐘模式", sticky_ds_mode_label(sticky_get_ds_mode()), ACT_STICKY_DS_MODE);
     row(c, nullptr, "深眠時鐘頻率", sticky_ds_clock_cadence_label(sticky_get_ds_clock_cadence()), ACT_STICKY_DS_CADENCE);
     row(c, nullptr, "定時聯網方式", sticky_ds_sync_mode_label(sticky_get_ds_sync_mode()), ACT_STICKY_DS_SYNC_MODE);

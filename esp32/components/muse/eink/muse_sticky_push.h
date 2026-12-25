@@ -168,7 +168,7 @@ struct cJSON *muse_eink_ha_list_json(void);
 struct cJSON *muse_eink_ha_list_json_opts(bool compact);
 
 /* Stocks watchlist compact Tuple JSON & single-slot patch (muse_eink_stocks.cpp) */
-struct cJSON *muse_eink_stocks_ls_json(void);
+struct cJSON *muse_eink_stocks_ls_json(struct cJSON *params, const char **err_code, const char **err_msg);
 struct cJSON *muse_eink_stocks_patch_json(struct cJSON *params, const char **err_code, const char **err_msg);
 
 /* Pomodoro focus timer control JSON (muse_eink_pomodoro.cpp) */

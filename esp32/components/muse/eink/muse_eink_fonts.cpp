@@ -191,6 +191,10 @@ static freeink::ui::RasterGlyphSource s_text_src(s_text, INK_THRESHOLD),
 
 static bool load(TtfFont &font, Arena &arena, const uint8_t *start, const uint8_t *end, const char *name)
 {
+    if (!start || !end || end <= start) {
+        ESP_LOGE(TAG, "font %s: empty or invalid range", name ? name : "?");
+        return false;
+    }
     void *mem = heap_caps_malloc(ARENA_BYTES, MALLOC_CAP_SPIRAM);
     if (!mem) {
         ESP_LOGE(TAG, "font %s: no memory", name);
@@ -200,6 +204,7 @@ static bool load(TtfFont &font, Arena &arena, const uint8_t *start, const uint8_
     font.setEmSizing(true);
     if (!font.init(start, (uint32_t)(end - start), arena)) {
         ESP_LOGE(TAG, "font %s: not a font", name);
+        heap_caps_free(mem);
         return false;
     }
     return true;
@@ -221,16 +226,24 @@ static bool load_from_storage_or_embed(TtfFont &font, Arena &arena, int slot,
                 ESP_LOGI(TAG, "Mirrored %s (%u B) to %s", name, (unsigned)emb_len, storage_path);
             }
             if (sticky_flash_assets::loadFileToPsram(storage_path, &buf, &len, 1024u * 1024u)) {
+                if (!load(font, arena, buf, buf + len, name)) {
+                    heap_caps_free(buf);
+                    return false;
+                }
                 s_ttf_psram[slot] = buf;
-                return load(font, arena, buf, buf + len, name);
+                return true;
             }
             return load(font, arena, emb_start, emb_end, name);
         }
         ESP_LOGE(TAG, "Missing external font %s", storage_path);
         return false;
     }
+    if (!load(font, arena, buf, buf + len, name)) {
+        heap_caps_free(buf);
+        return false;
+    }
     s_ttf_psram[slot] = buf;
-    return load(font, arena, buf, buf + len, name);
+    return true;
 }
 
 bool fonts_init(freeink::ui::DisplayTarget &target)

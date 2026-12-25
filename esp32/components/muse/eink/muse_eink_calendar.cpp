@@ -9,6 +9,7 @@
 #include "nvs.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -27,6 +28,8 @@ static int s_sel_day = 10;
 static int s_today_year = 2026;
 static int s_today_month = 12;
 static int s_today_day = 10;
+static int s_last_tick_hour = -1;
+static int s_last_tick_mday = -1;
 
 static const char *const kWdayZh[7] = {"日", "一", "二", "三", "四", "五", "六"};
 
@@ -509,10 +512,16 @@ static void on_cal_memo_confirmed(const char *text, void *ctx)
 static void sync_today(void)
 {
     struct tm ltm{};
-    if (muse_clock_local(&ltm) && ltm.tm_year + 1900 >= 2023) {
-        s_today_year = ltm.tm_year + 1900;
-        s_today_month = ltm.tm_mon + 1;
-        s_today_day = ltm.tm_mday;
+    if (muse_clock_local(&ltm)) {
+        const int y = ltm.tm_year + 1900;
+        const int m = ltm.tm_mon + 1;
+        const int d = ltm.tm_mday;
+        if (y >= 2023 && y <= kMaxViewYear && m >= 1 && m <= 12 &&
+            d >= 1 && d <= days_in_month(y, m)) {
+            s_today_year = y;
+            s_today_month = m;
+            s_today_day = d;
+        }
     }
     s_view_year = s_today_year;
     s_view_month = s_today_month;
@@ -527,6 +536,8 @@ void calendar_open(void)
     load_memos_nvs();
     sync_today();
     s_open = true;
+    s_last_tick_hour = -1;
+    s_last_tick_mday = -1;
     navigation_changed();
     request_draw();
 }
@@ -648,8 +659,14 @@ void calendar_screen(Screen &screen)
     float in_t = 0.0f, in_rh = 0.0f;
     int16_t temp_x10 = INT16_MIN, rh_x10 = INT16_MIN;
     if (sticky_sht40_get_cached(&in_t, &in_rh, false)) {
-        temp_x10 = (int16_t)(in_t >= 0.0f ? (in_t * 10.0f + 0.5f) : (in_t * 10.0f - 0.5f));
-        rh_x10 = (int16_t)(in_rh * 10.0f + 0.5f);
+        if (std::isfinite(in_t)) {
+            const float ct = std::clamp(in_t, -40.0f, 85.0f);
+            temp_x10 = (int16_t)(ct >= 0.0f ? (ct * 10.0f + 0.5f) : (ct * 10.0f - 0.5f));
+        }
+        if (std::isfinite(in_rh)) {
+            const float crh = std::clamp(in_rh, 0.0f, 100.0f);
+            rh_x10 = (int16_t)(crh * 10.0f + 0.5f);
+        }
     }
     draw_env_readings(W / 2, L.landscape ? (H - 36) : (H - 42), 0, temp_x10, rh_x10, true);
 }
@@ -731,7 +748,35 @@ bool calendar_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_u
     return true;
 }
 
-bool calendar_tick(void) { return false; }
+bool calendar_tick(void)
+{
+    if (!s_open) return false;
+    struct tm ltm{};
+    if (!muse_clock_local(&ltm) || (ltm.tm_year + 1900) < 2023) return false;
+    if (s_last_tick_hour == -1) {
+        s_last_tick_hour = ltm.tm_hour;
+        s_last_tick_mday = ltm.tm_mday;
+        return false;
+    }
+    if (ltm.tm_hour == s_last_tick_hour && ltm.tm_mday == s_last_tick_mday) {
+        return false;
+    }
+    const bool date_changed = (ltm.tm_mday != s_last_tick_mday);
+    s_last_tick_hour = ltm.tm_hour;
+    s_last_tick_mday = ltm.tm_mday;
+    if (date_changed) {
+        const bool viewing_today_month = (s_view_year == s_today_year && s_view_month == s_today_month);
+        s_today_year = ltm.tm_year + 1900;
+        s_today_month = ltm.tm_mon + 1;
+        s_today_day = ltm.tm_mday;
+        if (viewing_today_month) {
+            s_view_year = s_today_year;
+            s_view_month = s_today_month;
+            s_sel_day = s_today_day;
+        }
+    }
+    return true;
+}
 
 void calendar_draw_sleep_body(int year, int month, int day, int wday, int batt_pct,
                               int16_t temp_x10, int16_t rh_x10)
@@ -769,8 +814,12 @@ void calendar_draw_sleep_body(int year, int month, int day, int wday, int batt_p
         if (!landscape) {
             draw_text(28, 184, FONT_M20, ym, Color::Black);
             if (rbuf[0]) {
-                int rw = text_width(FONT_M16, rbuf);
-                draw_text(W - 28 - rw, 188, FONT_M16, rbuf, Color::Black);
+                const int ym_w = text_width(FONT_M20, ym);
+                const int rw_max = std::max(60, W - 56 - ym_w - 12);
+                char rfit[72];
+                fit_utf8_text(FONT_M16, rbuf, rw_max, rfit, sizeof(rfit));
+                const int rw = text_width(FONT_M16, rfit);
+                draw_text(W - 28 - rw, 188, FONT_M16, rfit, Color::Black);
             }
         } else {
             const int rx = gx0 + col_w * 7 + 20;
