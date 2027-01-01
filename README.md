@@ -39,16 +39,22 @@ Single-board, slimmed, security-hardened, and FreeType-powered **Muse Gadget SDK
 
 ### Live E-Paper Captures (FreeType `NotoSansTC` Vector Font)
 
-| Home (`v3.0.53`) | Markdown & Push History | Stocks Watchlist v2 | Home Assistant (2×2) |
-| :---: | :---: | :---: | :---: |
-| ![Home v3.0.53](assets/screens/sticky_home_v3053.png) | ![Markdown History](assets/screens/sticky_markdown_history.png) | ![Stocks](assets/screens/sticky_stocks.png) | ![Home Assistant](assets/screens/sticky_home_assistant.png) |
+| Home (`v3.0.53`) | Markdown & Push History | Stocks (`1/2`) | Stocks (`2/2` & Add) | Home Assistant (2×2) |
+| :---: | :---: | :---: | :---: | :---: |
+| ![Home v3.0.53](assets/screens/sticky_home_v3053.png) | ![Markdown History](assets/screens/sticky_markdown_history.png) | ![Stocks p1](assets/screens/sticky_stocks.png) | ![Stocks p2](assets/screens/sticky_stocks_p2.png) | ![Home Assistant](assets/screens/sticky_home_assistant.png) |
 
 <p align="center">
   <img src="assets/screens/sticky_calendar_landscape.png" alt="Landscape Lunar Calendar" width="640"><br>
   <sub>Landscape Lunar Calendar (800×480, solar terms, holidays, SHT40 temp/humidity)</sub>
 </p>
 
-> *Note: Earlier UI simulator previews are preserved inside `assets/` for CodeCraft Hub (`codecraft-app.json`) compatibility.*
+### Additional UI Layout References (Zhuyin IME, Handwriting & Games)
+
+| Portrait / Landscape Zhuyin IME & Handwriting | Games Center & Dual-Boot Preview |
+| :---: | :---: |
+| ![IME Layout](assets/Taurus_Muse_UI_Sim_Portrait_Landscape.png) | ![Games DualBoot](assets/Taurus_Muse_v22_Games_DualBoot_Preview.png) |
+
+> *Note: Live `eink.snap` captures come directly from reTerminal Sticky hardware. Earlier simulator layout references are preserved inside `assets/` for documentation and CodeCraft Hub (`codecraft-app.json`) compatibility.*
 
 ## Key Milestones (`v2.9.61` → `v3.0.53`)
 
