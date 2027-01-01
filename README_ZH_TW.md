@@ -39,16 +39,22 @@
 
 ### 電子紙原生截圖（FreeType `NotoSansTC` 向量字型）
 
-| 首頁（`v3.0.53`） | Markdown 推播與歷史 | 股市清單 v2 | 家電控制（2×2） |
-| :---: | :---: | :---: | :---: |
-| ![Home v3.0.53](assets/screens/sticky_home_v3053.png) | ![Markdown History](assets/screens/sticky_markdown_history.png) | ![Stocks](assets/screens/sticky_stocks.png) | ![Home Assistant](assets/screens/sticky_home_assistant.png) |
+| 首頁（`v3.0.53`） | Markdown 推播與歷史 | 股市清單（`1/2`） | 股市分頁（`2/2` 與新增） | 家電控制（2×2） |
+| :---: | :---: | :---: | :---: | :---: |
+| ![Home v3.0.53](assets/screens/sticky_home_v3053.png) | ![Markdown History](assets/screens/sticky_markdown_history.png) | ![Stocks p1](assets/screens/sticky_stocks.png) | ![Stocks p2](assets/screens/sticky_stocks_p2.png) | ![Home Assistant](assets/screens/sticky_home_assistant.png) |
 
 <p align="center">
   <img src="assets/screens/sticky_calendar_landscape.png" alt="橫向農曆行事曆" width="640"><br>
   <sub>橫向農曆行事曆（800×480，含節氣、假日與 SHT40 室內溫濕度）</sub>
 </p>
 
-> *註：早期模擬器圖片保留於 `assets/` 內以維持 CodeCraft Hub（`codecraft-app.json`）相容性。*
+### 補充介面參考圖（注音鍵盤／手寫／遊戲雙系統）
+
+| 直／橫向注音鍵盤與手寫輸入 | 益智遊戲中心與雙系統入口 |
+| :---: | :---: |
+| ![IME Layout](assets/Taurus_Muse_UI_Sim_Portrait_Landscape.png) | ![Games DualBoot](assets/Taurus_Muse_v22_Games_DualBoot_Preview.png) |
+
+> *註：上方 `eink.snap` 為 reTerminal Sticky 實機原生截圖；補充參考圖為介面設計示意圖，保留於 `assets/` 以供對照並維持 CodeCraft Hub（`codecraft-app.json`）相容性。*
 
 ## 版本演進摘要（`v2.9.61` → `v3.0.53`）
 
