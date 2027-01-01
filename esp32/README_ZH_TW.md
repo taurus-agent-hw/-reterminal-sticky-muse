@@ -1,9 +1,9 @@
-# Muse_Sticky (v3.0.50) — reTerminal Sticky 韌體
+# Muse_Sticky (v3.0.53) — reTerminal Sticky 韌體
 
 專為 **Seeed Studio reTerminal Sticky**（ESP32-S3、32 MB Flash DIO 80 MHz、8 MB Octal PSRAM、3.97" 800×480 SSD1677 電子紙、GT911 觸控、PCF8563 RTC、SHT40、BQ27220）調校之單板精簡、安全強化與統一向量字型版 **Muse Gadget SDK** 韌體。
 
 > **English README**：Please refer to [README.md](README.md).
-> **完整版次比較與變更紀錄**：請參閱 [CHANGELOG.md](CHANGELOG.md) 與 [RELEASE_NOTES_v3.0.21.md](RELEASE_NOTES_v3.0.21.md)。
+> **完整版次比較與變更紀錄**：請參閱 [CHANGELOG.md](CHANGELOG.md) 與 [../RELEASE_NOTES_v3.0.53.md](../RELEASE_NOTES_v3.0.53.md)。
 >
 > **先前公開 GitHub 基準版本**：[`taurus-agent-hw/-reterminal-sticky-muse`](https://github.com/taurus-agent-hw/-reterminal-sticky-muse)（`v2.9.61`，79-Patch）。
 >
@@ -11,7 +11,13 @@
 
 ---
 
-## v3.0.21 核心特性與最新更新
+## v3.0.53 最新更新（自 v3.0.21 以來重點）
+
+- **牆鐘對齊深眠與夜間策略（`v3.0.53`）**：白天定時收推播對齊 `:00/:15/:30/:45` 並先繪製時鐘再判斷連網同步；夜間（`23:00–06:59`）僅整點零 Wi-Fi 更新羅馬時鐘。
+- **7 頁白話設定重整（`v3.0.53`）**：7 大分類、整合 `深眠定時收推播`、`僅深眠時生效` 提示。
+- **待機穩定與推播隔離（`v3.0.51–v3.0.52`）**：電池待機刷新暫持 `NO_LIGHT_SLEEP`、`refresh_ms < 15` 防護、推播／聊天訊息槽隔離（`is_push`）、統一 Markdown 子集渲染（含巢狀清單）、`fit_line()` 避頭尾禁則、全面 `strlcpy`（`0/0/0/0/0`）、`sticky_cjk.otf` 缺檔 `FATAL_ERROR` 與 `desc[1536]` 移至 heap。
+
+### 既有基礎（`v3.0.21`）
 
 ### 1. 股票與測驗介面及跨頁操作修訂（`v3.0.21`）
 - **股市頁面（`muse_eink_stocks.cpp`）**：
@@ -41,9 +47,9 @@
 
 ```bash
 # 方式 A：下載 / clone 原始碼後先套用 FreeType 補丁，再直接使用 idf.py 建置（預設讀取 version.txt = 3.0.21）
-IDF_TARGET=esp32s3 idf.py -DPROJECT_VER=3.0.22 -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.sticky;devices/sdkconfig.reterminal-sticky" reconfigure
+IDF_TARGET=esp32s3 idf.py -DPROJECT_VER=3.0.53 -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.sticky;devices/sdkconfig.reterminal-sticky" reconfigure
 patch -p1 -N -d managed_components/freeink-sdk < patches/freeink_sdk_freetype.patch
-IDF_TARGET=esp32s3 idf.py -DPROJECT_VER=3.0.22 -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.sticky;devices/sdkconfig.reterminal-sticky" build
+IDF_TARGET=esp32s3 idf.py -DPROJECT_VER=3.0.53 -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.sticky;devices/sdkconfig.reterminal-sticky" build
 
 # 方式 B：使用輔助腳本
 ./tools/board.sh reterminal-sticky build
