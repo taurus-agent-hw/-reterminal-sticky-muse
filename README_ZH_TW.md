@@ -48,13 +48,7 @@
   <sub>橫向農曆行事曆（800×480，含節氣、假日與 SHT40 室內溫濕度）</sub>
 </p>
 
-### 補充介面參考圖（注音鍵盤／手寫／遊戲雙系統）
-
-| 直／橫向注音鍵盤與手寫輸入 | 益智遊戲中心與雙系統入口 |
-| :---: | :---: |
-| ![IME Layout](assets/Taurus_Muse_UI_Sim_Portrait_Landscape.png) | ![Games DualBoot](assets/Taurus_Muse_v22_Games_DualBoot_Preview.png) |
-
-> *註：上方 `eink.snap` 為 reTerminal Sticky 實機原生截圖；補充參考圖為介面設計示意圖，保留於 `assets/` 以供對照並維持 CodeCraft Hub（`codecraft-app.json`）相容性。*
+> *註：上方皆為 reTerminal Sticky 實機原生 `eink.snap` 截圖。舊版設計示意圖僅留存於 `assets/` 以維持 CodeCraft Hub（`codecraft-app.json`）相容性。*
 
 ## 版本演進摘要（`v2.9.61` → `v3.0.53`）
 

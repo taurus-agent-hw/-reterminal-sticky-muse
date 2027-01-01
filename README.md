@@ -48,13 +48,7 @@ Single-board, slimmed, security-hardened, and FreeType-powered **Muse Gadget SDK
   <sub>Landscape Lunar Calendar (800×480, solar terms, holidays, SHT40 temp/humidity)</sub>
 </p>
 
-### Additional UI Layout References (Zhuyin IME, Handwriting & Games)
-
-| Portrait / Landscape Zhuyin IME & Handwriting | Games Center & Dual-Boot Preview |
-| :---: | :---: |
-| ![IME Layout](assets/Taurus_Muse_UI_Sim_Portrait_Landscape.png) | ![Games DualBoot](assets/Taurus_Muse_v22_Games_DualBoot_Preview.png) |
-
-> *Note: Live `eink.snap` captures come directly from reTerminal Sticky hardware. Earlier simulator layout references are preserved inside `assets/` for documentation and CodeCraft Hub (`codecraft-app.json`) compatibility.*
+> *Note: All screenshots above are live `eink.snap` captures directly from reTerminal Sticky hardware. Earlier simulator files remain untouched under `assets/` only for CodeCraft Hub (`codecraft-app.json`) compatibility.*
 
 ## Key Milestones (`v2.9.61` → `v3.0.53`)
 
