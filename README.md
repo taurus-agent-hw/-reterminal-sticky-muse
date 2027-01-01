@@ -37,18 +37,26 @@ Single-board, slimmed, security-hardened, and FreeType-powered **Muse Gadget SDK
   <img src="assets/Muse_Sticky_Real_Device_Showcase.jpg" alt="Muse Sticky Real Device Showcase" width="320">
 </p>
 
-### Live E-Paper Captures (FreeType `NotoSansTC` Vector Font)
+### Live E-Paper Captures (`v3.0.53`, FreeType `NotoSansTC` Vector Font)
 
-| Home (`v3.0.53`) | Markdown & Push History | Stocks (`1/2`) | Stocks (`2/2` & Add) | Home Assistant (2×2) |
-| :---: | :---: | :---: | :---: | :---: |
-| ![Home v3.0.53](assets/screens/sticky_home_v3053.png) | ![Markdown History](assets/screens/sticky_markdown_history.png) | ![Stocks p1](assets/screens/sticky_stocks.png) | ![Stocks p2](assets/screens/sticky_stocks_p2.png) | ![Home Assistant](assets/screens/sticky_home_assistant.png) |
+| Home (`v3.0.53`) | 2027 Happy New Year Push Image | Toolbox (12 Apps) | 7-Page Settings (`v3.0.53`) |
+| :---: | :---: | :---: | :---: |
+| ![Home v3.0.53](assets/screens/sticky_home_v3053.png) | ![2027 Happy New Year](assets/screens/sticky_2027_newyear.png) | ![Toolbox v3.0.53](assets/screens/sticky_toolbox_v3053.png) | ![Settings v3.0.53](assets/screens/sticky_settings_v3053.png) |
+
+| Markdown & Push History | Portrait Zhuyin IME | Games Center (6 Games) | Quiz (`今日小挑戰`) |
+| :---: | :---: | :---: | :---: |
+| ![Markdown History](assets/screens/sticky_markdown_history.png) | ![Zhuyin IME Portrait](assets/screens/sticky_chat_ime_portrait_v3053.png) | ![Games Center](assets/screens/sticky_games_v3053.png) | ![Quiz](assets/screens/sticky_quiz_v3053.png) |
+
+| Sticky Notes (4 Cards) | Stocks (`1/2`) | Stocks (`2/2` & Add) | Home Assistant (2×2) |
+| :---: | :---: | :---: | :---: |
+| ![Sticky Notes](assets/screens/sticky_notes_v3053.png) | ![Stocks p1](assets/screens/sticky_stocks.png) | ![Stocks p2](assets/screens/sticky_stocks_p2.png) | ![Home Assistant](assets/screens/sticky_home_assistant.png) |
 
 <p align="center">
   <img src="assets/screens/sticky_calendar_landscape.png" alt="Landscape Lunar Calendar" width="640"><br>
   <sub>Landscape Lunar Calendar (800×480, solar terms, holidays, SHT40 temp/humidity)</sub>
 </p>
 
-> *Note: All screenshots above are live `eink.snap` captures directly from reTerminal Sticky hardware. Earlier simulator files remain untouched under `assets/` only for CodeCraft Hub (`codecraft-app.json`) compatibility.*
+> *Note: All 13 screenshots above are live `eink.snap` captures directly from reTerminal Sticky hardware (`sticky_settings_v3053.png` has home Wi-Fi SSID & LAN IP redacted). Earlier simulator files remain untouched under `assets/` only for CodeCraft Hub (`codecraft-app.json`) compatibility.*
 
 ## Key Milestones (`v2.9.61` → `v3.0.53`)
 
