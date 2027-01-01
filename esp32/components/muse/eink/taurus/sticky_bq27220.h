@@ -14,6 +14,7 @@ extern "C" {
 #endif
 
 #define STICKY_BQ27220_ADDR             0x55u
+#define STICKY_BQ27220_REG_TEMP         0x06u
 #define STICKY_BQ27220_REG_VOLTAGE      0x08u
 #define STICKY_BQ27220_REG_BATT_STATUS  0x0Au
 #define STICKY_BQ27220_REG_CURRENT      0x0Cu
@@ -22,6 +23,8 @@ extern "C" {
 #define STICKY_BQ27220_MV_MIN           2500u
 #define STICKY_BQ27220_MV_MAX           5000u
 #define STICKY_BQ27220_SOC_MAX          100u
+#define STICKY_BQ27220_TEMP_MIN_DK      2532u   /* -20.0 C (0.1 K) */
+#define STICKY_BQ27220_TEMP_MAX_DK      3582u   /* +85.0 C (0.1 K) */
 
 static inline uint16_t sticky_bq27220_le16(const uint8_t data[2])
 {
@@ -36,6 +39,11 @@ static inline bool sticky_bq27220_valid_mv(uint16_t mv)
 static inline bool sticky_bq27220_valid_soc(uint16_t soc)
 {
     return soc <= STICKY_BQ27220_SOC_MAX;
+}
+
+static inline bool sticky_bq27220_valid_temp_dk(uint16_t dk)
+{
+    return dk >= STICKY_BQ27220_TEMP_MIN_DK && dk <= STICKY_BQ27220_TEMP_MAX_DK;
 }
 
 #ifdef __cplusplus

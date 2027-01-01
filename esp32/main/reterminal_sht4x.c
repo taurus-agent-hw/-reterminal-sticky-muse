@@ -37,6 +37,7 @@
 #define SHT4X_CMD_MEASURE_HPM 0xFD
 #define SHT4X_MEASURE_MS      10
 
+#if !CONFIG_MUSE_BOARD_RETERMINAL_STICKY || !defined(ESP_PLATFORM)
 // CRC-8 of each 2-byte word: polynomial 0x31, initialized to 0xFF.
 static uint8_t sht4x_crc(const uint8_t *data, size_t len) {
     uint8_t crc = 0xFF;
@@ -63,6 +64,7 @@ static bool sht4x_decode(const uint8_t raw[6], float *temp_c, float *rh_pct) {
     if (*rh_pct > 100.0f) *rh_pct = 100.0f;
     return isfinite(*temp_c) && isfinite(*rh_pct);
 }
+#endif
 
 // Readings older than this count as missing, so a dead sensor drops out.
 #define STALE_US (30LL * 1000 * 1000)
@@ -142,9 +144,9 @@ static const char *TAG = "link.sht4x";
 
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 static reading_t s_readings[SENSOR_COUNT];
+#if !CONFIG_MUSE_BOARD_RETERMINAL_STICKY
 static i2c_master_dev_handle_t s_dev = NULL;
-
-#ifdef CONFIG_MUSE_STICKY_SD
+#else
 extern bool sticky_sht40_get_cached(float *temp_c, float *rh_pct, bool force_refresh);
 #endif
 
@@ -153,7 +155,7 @@ extern bool sticky_sht40_get_cached(float *temp_c, float *rh_pct, bool force_ref
 
 static bool poll_once(void) {
     float temp_c = 0.0f, rh_pct = 0.0f;
-#ifdef CONFIG_MUSE_STICKY_SD
+#if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
     if (!sticky_sht40_get_cached(&temp_c, &rh_pct, true)) return false;
 #else
     uint8_t cmd = SHT4X_CMD_MEASURE_HPM;
@@ -199,6 +201,7 @@ static void sensors_task(void *arg) {
 }
 
 void reterminal_sht4x_init(void) {
+#if !CONFIG_MUSE_BOARD_RETERMINAL_STICKY
     i2c_master_bus_config_t bus_cfg = {
         .i2c_port = SHT4X_I2C_PORT,
         .sda_io_num = SHT4X_SDA_GPIO,
@@ -226,6 +229,7 @@ void reterminal_sht4x_init(void) {
         if (owns_bus && bus) i2c_del_master_bus(bus);
         return;
     }
+#endif
     if (xTaskCreate(sensors_task, "sht4x", 3072, NULL, 2, NULL) != pdPASS) {
         ESP_LOGE(TAG, "failed to start the sensor task");
         return;

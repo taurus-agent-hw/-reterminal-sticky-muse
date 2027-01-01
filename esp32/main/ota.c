@@ -875,7 +875,7 @@ static void save_boot_record(uint32_t magic, bool force, ota_result_t result,
     s_boot_record.magic = magic;
     s_boot_record.force = force;
     s_boot_record.result = result;
-    strncpy(s_boot_record.text, text, sizeof(s_boot_record.text) - 1);
+    strlcpy(s_boot_record.text, text ? text : "", sizeof(s_boot_record.text));
     s_boot_record.checksum = boot_record_checksum();
 }
 

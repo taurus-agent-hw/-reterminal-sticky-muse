@@ -46,8 +46,8 @@
 #endif
 
 /* Partitions this image erases itself: the rest have an owner here (owner_data.h). */
-#if !CONFIG_MUSE_WASM_APPS
-#define WIPE_APPS 1    /* apps and files */
+#if !CONFIG_MUSE_WASM_APPS && !CONFIG_MUSE_UI_FREEINK
+#define WIPE_APPS 1    /* apps and files (Sticky mounts /storage on live "apps" LittleFS) */
 #endif
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
 #define QUEUE_OWNED 1  /* mg_ble wipes mg_queue, with or without the queue: asked from the wipe task, holding no lock */
@@ -261,6 +261,16 @@ static const owner_key_t k_lock_keys[] = {MUSE_OWNER_LOCK_KEYS};
 static const owner_key_t k_wifi_keys[] = {MUSE_OWNER_WIFI_KEYS};
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
+/* Open an existing NVS namespace for writing without creating it if absent. */
+static esp_err_t open_existing_rw(const char *ns, nvs_handle_t *out)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(ns, NVS_READONLY, &h);
+    if (err != ESP_OK) return err;
+    nvs_close(h);
+    return nvs_open(ns, NVS_READWRITE, out);
+}
+
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
 static const char *const k_sticky_owner_namespaces[] = {
     "taurus_mru", "taurus_ime", "sticky_push", "sticky_qr",
@@ -274,12 +284,8 @@ static bool forget_sticky_namespaces(void)
     for (size_t i = 0; i < COUNT(k_sticky_owner_namespaces); i++) {
         const char *ns = k_sticky_owner_namespaces[i];
         nvs_handle_t h;
-        esp_err_t err = nvs_open(ns, NVS_READONLY, &h);
+        esp_err_t err = open_existing_rw(ns, &h);
         if (err == ESP_ERR_NVS_NOT_FOUND) continue;
-        if (err == ESP_OK) {
-            nvs_close(h);
-            err = nvs_open(ns, NVS_READWRITE, &h);
-        }
         if (err == ESP_OK) {
             err = nvs_erase_all(h);
             if (err == ESP_OK) err = nvs_commit(h);
@@ -301,12 +307,8 @@ static bool forget_keys(const owner_key_t *keys, size_t n)
     bool ok = true;
     for (size_t i = 0; i < n; i++) {
         nvs_handle_t h;
-        esp_err_t err = nvs_open(keys[i].ns, NVS_READONLY, &h);
+        esp_err_t err = open_existing_rw(keys[i].ns, &h);
         if (err == ESP_ERR_NVS_NOT_FOUND) continue;
-        if (err == ESP_OK) {
-            nvs_close(h);
-            err = nvs_open(keys[i].ns, NVS_READWRITE, &h);
-        }
         if (err == ESP_OK) {
             err = nvs_erase_key(h, keys[i].key);
             if (err == ESP_OK || err == ESP_ERR_NVS_NOT_FOUND) err = nvs_commit(h);

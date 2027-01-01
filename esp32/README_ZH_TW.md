@@ -1,67 +1,72 @@
-# Muse_Sticky (v2.9.94) — reTerminal Sticky 單板精簡韌體
+# Muse_Sticky (v3.0.50) — reTerminal Sticky 韌體
 
-專為 **Seeed Studio reTerminal Sticky**（ESP32-S3、32 MB Flash DIO 80 MHz、8 MB Octal PSRAM、3.97" 800×480 SSD1677 電子紙、GT911 觸控、PCF8563 RTC、SHT40、BQ27220）調校的單板極簡、安全強化版 **Muse Gadget SDK** 韌體。
+專為 **Seeed Studio reTerminal Sticky**（ESP32-S3、32 MB Flash DIO 80 MHz、8 MB Octal PSRAM、3.97" 800×480 SSD1677 電子紙、GT911 觸控、PCF8563 RTC、SHT40、BQ27220）調校之單板精簡、安全強化與統一向量字型版 **Muse Gadget SDK** 韌體。
 
 > **English README**：Please refer to [README.md](README.md).
+> **完整版次比較與變更紀錄**：請參閱 [CHANGELOG.md](CHANGELOG.md) 與 [RELEASE_NOTES_v3.0.21.md](RELEASE_NOTES_v3.0.21.md)。
 >
 > **先前公開 GitHub 基準版本**：[`taurus-agent-hw/-reterminal-sticky-muse`](https://github.com/taurus-agent-hw/-reterminal-sticky-muse)（`v2.9.61`，79-Patch）。
 >
 > **⚠️ 禁刷警示**：**`v2.9.77`** 與 **`v2.9.83`** 已知有 OOM 問題，請勿刷寫。
 
-## v2.9.94 核心更新
+---
 
-- **編譯與記憶體閘門**：使用 **ESP-IDF v6.0.3**（`xtensa-esp-elf/esp-15.2.0_20251204`）完整實編。`muse-gadget.bin` 為 **`3,805,184 B`（`0x3a1000`）**，`0x700000` 分區剩餘 **`48%`（`0x35f000`）**，較 `v2.9.93`（`0x3c1000` / 46%）**縮減 128 KB**；記憶體閘門 **PASS**（`flash_mode=DIO`、`IRAM_seg4=93,700 B`、`DRAM_seg1=0x3fc9ba00`）。
-- **單板極簡瘦身（-40.3%）**：已刪除 211 個過時／非 Sticky 檔案（`34.41 MB → 20.55 MB`），並再移除 6 個零引用之非 Sticky 分區表與設定檔（`partitions_c3_oled_042.csv`、`partitions_cyd_4mb.csv`、`partitions_mosaico_vibe2.csv`、`partitions_opengnd_sku01.csv`、`partitions_waveshare_c6_lcd_147.csv`、`sdkconfig.defaults.esp32c61`）。**字型僅保留中英字型**（CJK 16 / HD 16 / HD 22 + Latin），並保留 `components/muse_apps/` 供未來擴充。
-- **不安全 C API 歸零**：`main/` 與 `components/muse/` 內所有 `strcpy`、`strcat`、`sprintf`、`atoi` 全數替換為安全有界函式（`strlcpy`、`snprintf`、`strtol`、`strtoul`），實測為 **0/0/0/0/0**（唯一正規式命中之 `gets(` 為 `muse_app_view.h:36` 註解文字）。
-- **省電與 UI 回歸確認**：已納入 `pdca317`（`CONFIG_BT_CTRL_MODEM_SLEEP=y`、`MODE_1`、`CONFIG_ESP_WIFI_SLP_IRAM_OPT=n`）、`pdca312` 同心弧形 Wi-Fi 圖示（`draw_wifi_badge`）與 `pdca315` 雙省電設定（`每小時(極致省電)`、`靜默聯網(無觸控)`）。
-- **`dev_signing_key.pem` 安全說明**：經核實為上游公開共用開發測試金鑰（`sdkconfig.defaults` 標註 `SHARED DEV KEY checked into the repo`），保留供編譯驗證；`.gitignore` 已補上 `*.env`、`muse.env` 與 `.sdk-token`。
+## v3.0.21 核心特性與最新更新
 
-## 版本演進摘要（`v2.9.61` → `v2.9.94`）
+### 1. 股票與測驗介面及跨頁操作修訂（`v3.0.21`）
+- **股市頁面（`muse_eink_stocks.cpp`）**：
+  - 修復多頁子分頁（`◀ 1/N ▶`）觸控分界錯位問題：重構 `compute_subpage_nav()`，為 `◀` 上頁與 `▶` 下頁提供獨立 `46 px` 寬點擊區，並新增左右滑動換頁手勢。
+  - 新增頂部標題列常駐 `+` 鈕（全域上限 `20` 檔內隨時可新增，解決分頁剛好滿 `4/8/12/16` 檔時找不到 `+ 新增自選股` 的盲區）。
+  - 狀態列左側與分頁標籤導入 `fit_utf8_sized()` 限寬截字防重疊，卡片與詳情頁改用 `draw_text_sized()` 抗鋸齒繪製，詳情頁支援顯示 `note` 備註；背景工作者在閒置時會預抓同分頁其餘待載入個股。
+- **測驗頁面（`muse_eink_quiz.cpp`）**：
+  - 挑戰包清單擴充至 `kMaxBanks = 24`（PSRAM + ID 排序），直向每頁 `5` 筆、橫向每頁 `3` 筆，補齊 `< 上頁 | 第 p/N 頁 | 下頁 >` 底部翻頁列與左右滑動切換；新增長按卡片刪除確認流程與作答中按返回退回清單功能。
+  - 題幹支援動態多級縮字與折行（直向最多 8 行、橫向最多 6 行），解決長題幹截斷問題；橫向 3–4 選項改為 **2×2 網格**大按鈕並支援雙行自動縮字；結算星星擴充至最多 `20` 顆（雙排顯示）。
+- **跨頁一致體驗（P2）**：
+  - 設定頁長清單右側補上比例捲動軸；推圖相簿補上左右滑動翻頁；便利貼純文字區自動調降字級防長文裁切；行事曆備忘標題顯示 `(n/20)` 容量與滿額提示。
 
-自先前公開 GitHub 版本（`v2.9.61`，79-Patch）以來之重要功能與架構修訂摘錄：
+### 2. 統一 FreeType 向量字型、吉他調音仲裁與便利貼手繪引擎（`v3.0.20r4` 整合）
+- **統一中英文 FreeType 向量引擎（`FtFont` + `NotoSansTC`）**：啟用 FreeType CFF/Autohint（`patches/freeink_sdk_freetype.patch`），內嵌 `sticky_cjk.otf`（`2,760,824 B`、`10,258` 字形，衍生自 SIL OFL 1.1 `NotoSansTC-Regular.otf`），結合 PSRAM `CachedFtFont` 與 4×4 Bayer 有序抖動；支援 `/sdcard/fonts/`、`/storage/fonts/` 執行期探索與共用。
+- **吉他調音即時 PDM 麥克風仲裁**：`voice_task` 待命擷取自動暫停，解決 PDM 取樣率減半（`7766.6 Hz → 15999.9 Hz`）與電源衝突；將 `ESP_LOGW` 移出臨界區、修正 `50`-hop 校準與 `0..24 dB` 自適應 AGC。
+- **便利貼升級（`muse_eink_notes.cpp`）**：手繪線段擴充至 `2048` 筆（`"NIN2"` 格式向下相容 `"NINK"`）、線上共線合併、`[復原]` Undo、`[畫筆/橡皮]`、3 段筆刷與 3 種 NVS 記憶底紋（空白／橫線／點陣），直／橫向等比例映射。
 
-| 版本區間 | 功能與架構修訂重點 |
-| --- | --- |
-| **v2.9.94** *(最新推薦)* | 單板瘦身 -40.3%（移除 217 個過時／非 Sticky 檔案）、不安全 C API 歸零（0/0/0/0/0）、納入 `pdca317` BT 省電／`pdca312` 同心弧形 Wi-Fi 圖示／`pdca315` 雙省電模式；韌體再縮減 128 KB（`0x3a1000`，剩餘 48%）。 |
-| **v2.9.91 – v2.9.93** | 同心弧形 Wi-Fi 圖示（`draw_wifi_badge`）、雙模式深眠時鐘與靜默聯網省電修正、`每小時(極致省電)` 設定與 PDCA #306–#315 穩定性整併。 |
-| **v2.9.88 – v2.9.90** | 還原 A96 新版行事曆 UI（`v2.9.90`）、動態色溫條與 Camera 預覽、序列埠 8 格介面、移除舊相框分支（`v2.9.88`）。 |
-| **v2.9.84 – v2.9.87** | 修復關鍵 OOM 崩潰迴圈（`v2.9.84`）、P0 穩定性與 P1 HA 通用化（`v2.9.85`）、NVS key／番茄鐘與股市 Mutex／離線繪製修正（`v2.9.86`）、HA 2×2 兩頁 8 槽位可配置版面與動態 `input_select`／風扇 `preset_modes`／`media_stop` 獨立按鈕（`v2.9.87`）。 |
-| **v2.9.83 / v2.9.77** | 🚫 **禁刷（已知 OOM）** — 請改刷 `v2.9.84+` 或最新版 `v2.9.94`。 |
-| **v2.9.78 – v2.9.82** | 低記憶體 OOM 修復（`v2.9.78`）、PDCA #271–#284 批次整併（`v2.9.79`）、共用筆畫元件與準即時手寫刷新優化（`v2.9.80`）。 |
-| **v2.9.71 – v2.9.76** | 共用向量圖示庫與家電特大 2 字標籤／首頁防變淡（`v2.9.71`）、家電局部刷新與 Muse 按鈕加寬（`v2.9.72`）、4+1 可自訂語音快捷引導按鈕與 NVS 持久化（`v2.9.73`）、語音快捷引導面板最大化（`v2.9.74`）。 |
-| **v2.9.66 – v2.9.70** | 行事曆共用元件重構（`v2.9.67`）、共用觸控喚醒重置修復（`v2.9.68`）、DMA/Wi-Fi/LWIP 快取組態與家電統一水位圖（`v2.9.69`）、ESP-IDF v6.0.3 編譯基準確立（`v2.9.70`）。 |
-| **v2.9.62 – v2.9.65** | 統一 16 px 思源黑體繁中字型、SD 注音詞庫一鍵同步包、累計 95 → 103 支補丁整併。 |
-| **v2.9.61** *(先前 GitHub 發布版)* | 先前公開基準版本（79-Patch：`A30–A69, B27–B65`），見 [`taurus-agent-hw/-reterminal-sticky-muse`](https://github.com/taurus-agent-hw/-reterminal-sticky-muse)。 |
+### 3. 穩定性、深眠與注音輸入法 v3.1 底層整併（`v3.0.19 – v3.0.20r3`）
+- **深眠時鐘與低功耗電源隔離**：`sticky_env_rtc.c` 將 GT911 RST 與蜂鳴器納入 `kOffRails` 隔離維持低電位；修正深眠羅馬時鐘局部刷屏參數與 RTC `>ds.info` 診斷。
+- **並發與資料原子性**：`muse_eink_taurus_chat.cpp` 導入 `TCH6` CRC32 歷史紀錄、`ui_task` 外部更新佇列、`>eink.touch` 狀態同步鎖定；`muse_sticky_push.cpp` 全面改用 `fsync` + `.tmp/.bak` 原子替換；`muse_eink_stocks.cpp` 台股優先走 Yahoo 5m（失敗才回退 TWSE 並設 6 小時 TLS 退避）。
 
-## 燒錄方式（預設 `921600` baud）
+---
 
-### 推薦：僅燒錄 App（保留 NVS / Wi-Fi / 配對資料）
+## 從原始碼建置（ESP-IDF v6.0.3）
+
+請務必指定 ESP32-S3 與 Sticky 32 MB 預設組態，確保分區與 `partitions_muse_sticky_32mb.csv`（`partition-table @ 0x8000`、`otadata @ 0x15000`、32 MB DIO Flash、Octal PSRAM）一致：
+
+```bash
+# 方式 A：下載 / clone 原始碼後先套用 FreeType 補丁，再直接使用 idf.py 建置（預設讀取 version.txt = 3.0.21）
+IDF_TARGET=esp32s3 idf.py -DPROJECT_VER=3.0.22 -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.sticky;devices/sdkconfig.reterminal-sticky" reconfigure
+patch -p1 -N -d managed_components/freeink-sdk < patches/freeink_sdk_freetype.patch
+IDF_TARGET=esp32s3 idf.py -DPROJECT_VER=3.0.22 -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.sticky;devices/sdkconfig.reterminal-sticky" build
+
+# 方式 B：使用輔助腳本
+./tools/board.sh reterminal-sticky build
+```
+
+- **說明**：外網開發請先參閱 [cmake/signing_key.cmake](cmake/signing_key.cmake) 與 `.gitignore`（`*.env`、`muse.env`、`.sdk-token` 已排除）；`dev_signing_key.pem` 為上游公開共用開發測試金鑰，正式商業量產請設 `CONFIG_HOMEHUB_DEV_BUILD=n` 並使用私有金鑰。
+
+## 燒錄方式（`921600` / `1500000` baud）
+
+### 僅更新主程式（同分區表升級，保留 Wi-Fi / 配對 / HA 設定）
 ```bash
 python -m esptool --chip esp32s3 -p <COM_PORT> -b 921600 --before default-reset --after hard-reset write-flash --flash-mode dio --flash-size keep --flash-freq 80m 0x20000 muse-gadget.bin
 ```
 
-### 完整燒錄（空白板或首次燒錄）
+### 完整分區燒錄（新機／跨大版升級建議，不抹除 `0x9000` NVS 設定）
+> 特別注意：`otadata` 必須燒錄於 **`0x15000`**（切勿使用舊版 8 MB 分區表之 `0x17000`）。
+
 ```bash
 python -m esptool --chip esp32s3 -p <COM_PORT> -b 921600 --before default-reset --after hard-reset write-flash --flash-mode dio --flash-size keep --flash-freq 80m 0x0 bootloader.bin 0x8000 partition-table.bin 0x15000 ota_data_initial.bin 0x17000 phy_init_data.bin 0x20000 muse-gadget.bin
 ```
 
-## v2.9.94 二進位檔 SHA-256 校驗碼
+## 授權條款
 
-| 檔案 | 位移 | 大小 (B) | SHA-256 |
-| --- | --- | ---: | --- |
-| `muse-gadget-v2.9.94-bin.zip` | — | 2,516,996 | `b78726cd68379e9ab1bac23b4fb071969e06e4629ca67c76943b41ed36f10584` |
-| `muse-gadget.bin` | `0x20000` | 3,805,184 | `66de6a00ba127b3b803a69f994a15ef4869e8e35873487f422f229d9d30fe050` |
-| `bootloader.bin` | `0x0` | 20,208 | `9808cfdd2620ae01cc307e62c9c72b531f94f012f0d03c3d56cafaa8f6f62339` |
-| `partition-table.bin` | `0x8000` | 3,072 | `7d25daed99ba5facf3fa4d8e863d4a2e7c29ffa6bf934ad2dd78c67ce6f4c779` |
-| `ota_data_initial.bin` | `0x15000` | 8,192 | `7d2c7ac4888bfd75cd5f56e8d61f69595121183afc81556c876732fd3782c62f` |
-| `phy_init_data.bin` | `0x17000` | 144 | `6ab5d4967e217525a869b23b4a6cb737bed91ca56d793d58474d168464eec1dd` |
-
-## 獨立注音輸入法模組（Sticky Zhuyin IME）
-
-- **發布就緒版（`v2.9.33-B167-pdca321`）**：`sticky-zhuyin-ime-v2.9.33-B167_PDCA318_321_ReleaseReady.zip` — 已整併 `pdca318`（ZWS/keycap 過濾）、`pdca320`（`canEraseWithinRegion()` Flash 擦除邊界防護）與 `pdca321`（繁中避頭尾斷行），並已清理 `__pycache__/*.pyc`。
-
-## 授權條款說明
-
-- **GitHub 儲存庫根目錄（`taurus-agent-hw/-reterminal-sticky-muse`）**：**GNU AGPL-3.0**（`LICENSE`）。
-- **上游 `esp32/` Muse Gadget SDK**：**Apache-2.0**（詳見原始碼標頭之 Meta Platforms 版權聲明）。
-- **獨立 `sticky-zhuyin-ime` 模組**：**MIT**。
+- **GitHub 儲存庫根目錄**：**GNU AGPL-3.0**（[licenses/](licenses/)）。
+- **上游 `esp32/` Muse Gadget SDK**：**Apache-2.0**。
+- **字型資產**：`sticky_cjk.otf` 衍生自 **SIL OFL 1.1** 授權之 `Noto Sans TC`（`NotoSansTC-Regular.otf`）。

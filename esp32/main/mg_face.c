@@ -144,46 +144,47 @@ static void set_last(const char *fmt, const char *what)
 
 /* ---- NVS ---------------------------------------------------------------- */
 
-static void pick_save(face_pick_t pick)
+static void face_nvs_save_u8(const char *key, uint8_t value)
 {
     nvs_handle_t h;
     if (nvs_open(FACE_NS, NVS_READWRITE, &h) == ESP_OK) {
-        nvs_set_u8(h, FACE_KEY_PICK, (uint8_t)pick);
+        nvs_set_u8(h, key, value);
         nvs_commit(h);
         nvs_close(h);
     }
 }
 
-static face_pick_t pick_load(void)
+static uint8_t face_nvs_load_u8(const char *key, uint8_t def)
 {
     nvs_handle_t h;
-    uint8_t v = FACE_PICK_UNSET;
+    uint8_t v = def;
     if (nvs_open(FACE_NS, NVS_READONLY, &h) == ESP_OK) {
-        nvs_get_u8(h, FACE_KEY_PICK, &v);
+        nvs_get_u8(h, key, &v);
         nvs_close(h);
     }
+    return v;
+}
+
+static void pick_save(face_pick_t pick)
+{
+    face_nvs_save_u8(FACE_KEY_PICK, (uint8_t)pick);
+}
+
+static face_pick_t pick_load(void)
+{
+    uint8_t v = face_nvs_load_u8(FACE_KEY_PICK, FACE_PICK_UNSET);
     return v == FACE_PICK_PIXEL || v == FACE_PICK_AVATAR ? (face_pick_t)v : FACE_PICK_UNSET;
 }
 
 static void size_save(face_size_t size)
 {
-    nvs_handle_t h;
-    if (nvs_open(FACE_NS, NVS_READWRITE, &h) == ESP_OK) {
-        nvs_set_u8(h, FACE_KEY_SIZE, (uint8_t)size);
-        nvs_commit(h);
-        nvs_close(h);
-    }
+    face_nvs_save_u8(FACE_KEY_SIZE, (uint8_t)size);
 }
 
 /* Large unless Small was saved (nothing saved, or anything else: Large). */
 static face_size_t size_load(void)
 {
-    nvs_handle_t h;
-    uint8_t v = FACE_SIZE_LARGE;
-    if (nvs_open(FACE_NS, NVS_READONLY, &h) == ESP_OK) {
-        nvs_get_u8(h, FACE_KEY_SIZE, &v);
-        nvs_close(h);
-    }
+    uint8_t v = face_nvs_load_u8(FACE_KEY_SIZE, FACE_SIZE_LARGE);
     return v == FACE_SIZE_SMALL ? FACE_SIZE_SMALL : FACE_SIZE_LARGE;
 }
 

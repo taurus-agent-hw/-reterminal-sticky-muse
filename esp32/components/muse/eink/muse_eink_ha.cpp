@@ -4,8 +4,7 @@
  * Architecture (Plan A):
  *  - Direct LAN HTTP REST API (GET /api/states/<entity>, POST /api/services/<domain>/<service>).
  *  - Credentials (ha_url, ha_token) stored write-only in NVS namespace "sticky_ha".
- *  - 2x2 borderless quadrant layout (2 pages, 7 slots: 4 lights, 1 fan, 1 speaker, 1 photo frame)
- *    with Layer 2 detail sliders.
+ *  - 2x2 borderless quadrant layout (2 pages, 8 slots) with Layer 2 detail sliders.
  *  - Zero persistent DIRAM/PSRAM footprint: all runtime state & HTTP scratch buffers are
  *    allocated on ha_open() and freed when ha_close() finishes.
  */
@@ -25,6 +24,8 @@
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
+#include "muse_http_util.h"
+#include "muse_eink_util.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
@@ -44,6 +45,7 @@ static constexpr int kDevSlots = 8;   /* 2x2 x 2 pages = 8 configurable HA slots
 static constexpr int kTotalSlots = 8;
 static constexpr size_t kHttpBufCap = 16384;
 static constexpr int64_t kPollIntervalUs = 8LL * 1000000LL;
+static std::atomic<int64_t> s_poll_backoff_us{kPollIntervalUs};
 
 static const char *const kDefaultEntities[kDevSlots] = {
     "light.desk_lamp",
@@ -79,7 +81,7 @@ static HaKind slot_kind(const char *entity)
     if (strncmp(entity, "input_boolean.", 14) == 0) return HaKind::InputBoolean;
     if (strncmp(entity, "input_select.", 13) == 0) return HaKind::InputSelect;
     if (strncmp(entity, "script.", 7) == 0) return HaKind::Script;
-    if (strncmp(entity, "camera.", 7) == 0) return HaKind::Camera;
+    if (strncmp(entity, "camera.", 7) == 0 || strncmp(entity, "image.", 6) == 0) return HaKind::Camera;
     return HaKind::Light;
 }
 
@@ -93,24 +95,14 @@ static const char *slot_domain(HaKind k, const char *entity = nullptr)
         case HaKind::InputBoolean: return "input_boolean";
         case HaKind::InputSelect: return "input_select";
         case HaKind::Script: return "script";
-        case HaKind::Camera: return "camera";
+        case HaKind::Camera: return (entity && strncmp(entity, "image.", 6) == 0) ? "image" : "camera";
         default: return "light";
     }
 }
 
 static void copy_utf8_trunc(char *dst, size_t cap, const char *src)
 {
-    if (!dst || cap == 0) return;
-    if (!src) { dst[0] = '\0'; return; }
-    size_t i = 0;
-    while (src[i] && i + 1 < cap) {
-        unsigned char c = (unsigned char)src[i];
-        size_t clen = (c < 0x80) ? 1 : ((c & 0xE0) == 0xC0) ? 2 : ((c & 0xF0) == 0xE0) ? 3 : 4;
-        if (i + clen >= cap) break;
-        for (size_t k = 0; k < clen && src[i + k]; ++k) dst[i + k] = src[i + k];
-        i += clen;
-    }
-    dst[i] = '\0';
+    muse_eink_util::copy_utf8_safe(dst, cap, src);
 }
 
 struct HaSlot {
@@ -156,11 +148,9 @@ struct HaRuntime {
     char status_msg[64];
     int page;
     int subpage_dev; /* -1 = main 2x2 grid, 0..6 = Layer 2 subpage */
-    int frame_count;
-    int frame_idx;
+
     int frame_page;
     bool frame_shuffle;
-    char frame_paths[16][96];
     uint8_t *cam_gray;
     int cam_w;
     int cam_h;
@@ -176,13 +166,13 @@ static std::atomic<bool> s_open{false};
 static std::atomic<bool> s_dirty{false};
 static std::atomic<bool> s_fetching{false};
 static std::atomic<bool> s_poll_req{false};
-static int64_t s_last_poll_us = 0;
+static std::atomic<int64_t> s_last_poll_us{0};
 static std::atomic<int> s_cam_req_slot{-1};
+static std::atomic<int> s_cmd_pending{0};
 
 static void ha_secure_zero(void *p, size_t n)
 {
-    volatile unsigned char *vp = static_cast<volatile unsigned char *>(p);
-    while (n--) *vp++ = 0;
+    muse_eink_util::secure_zero(p, n);
 }
 
 static void free_runtime_locked(void)
@@ -199,6 +189,7 @@ static void free_runtime_locked(void)
         free(s_rt->http_buf);
         s_rt->http_buf = nullptr;
     }
+    s_cmd_pending.store(0, std::memory_order_release);
     ha_secure_zero(s_rt->ha_token, sizeof(s_rt->ha_token));
     free(s_rt);
     s_rt = nullptr;
@@ -244,8 +235,14 @@ static esp_err_t on_http_event(esp_http_client_event_t *evt)
 static bool ha_valid_url_scheme(const char *u)
 {
     if (!u || !u[0]) return false;
-    return (strncmp(u, "http://", 7) == 0 && u[7] != '\0') ||
-           (strncmp(u, "https://", 8) == 0 && u[8] != '\0');
+    const size_t scheme_len = (strncasecmp(u, "http://", 7) == 0) ? 7u
+                            : (strncasecmp(u, "https://", 8) == 0) ? 8u : 0u;
+    if (scheme_len == 0u || u[scheme_len] == '\0' || u[scheme_len] == '/') return false;
+    for (const char *p = u + scheme_len; *p != '\0'; ++p) {
+        const unsigned char c = static_cast<unsigned char>(*p);
+        if (c <= 0x20u || c == 0x7Fu || c == '\\') return false;
+    }
+    return true;
 }
 
 static bool ha_entity_id_safe(const char *e);
@@ -261,21 +258,17 @@ static bool ha_http_request(const char *base_url, const char *token, const char 
     if (ulen < 0 || (size_t)ulen >= sizeof(url)) return false;
 
     char auth[280];
-    snprintf(auth, sizeof(auth), "Bearer %s", token);
+    int alen = snprintf(auth, sizeof(auth), "Bearer %s", token);
+    if (alen < 0 || static_cast<size_t>(alen) >= sizeof(auth)) {
+        ha_secure_zero(auth, sizeof(auth));
+        return false;
+    }
 
     HttpBuf hb{buf, 0, cap, false};
     buf[0] = '\0';
 
-    esp_http_client_config_t cfg = {};
-    cfg.url = url;
-    cfg.timeout_ms = 4000;
-    cfg.buffer_size = 2048;
-    cfg.buffer_size_tx = 1024;
-    cfg.disable_auto_redirect = true;
+    esp_http_client_config_t cfg = muse_http_util::make_http_config(url, 2500, 2048, 1024);
     cfg.method = post_body ? HTTP_METHOD_POST : HTTP_METHOD_GET;
-    if (strncmp(url, "https://", 8) == 0) {
-        cfg.crt_bundle_attach = esp_crt_bundle_attach;
-    }
     cfg.event_handler = on_http_event;
     cfg.user_data = &hb;
 
@@ -499,20 +492,16 @@ static void fetch_camera_proxy(const char *base_url, const char *token, int slot
     char auth[280];
     int alen = snprintf(auth, sizeof(auth), "Bearer %s", token);
     if (alen < 0 || static_cast<size_t>(alen) >= sizeof(auth)) {
+        ha_secure_zero(auth, sizeof(auth));
         set_msg("Token 長度超限", true);
         return;
     }
 
-    esp_http_client_config_t cfg = {};
-    cfg.url = url;
-    cfg.timeout_ms = 6000;
-    cfg.buffer_size = 4096;
-    cfg.buffer_size_tx = 512;
-    cfg.disable_auto_redirect = true;
-    if (strncmp(url, "https://", 8) == 0) cfg.crt_bundle_attach = esp_crt_bundle_attach;
+    esp_http_client_config_t cfg = muse_http_util::make_http_config(url, 6000, 4096, 512);
 
     esp_http_client_handle_t cli = esp_http_client_init(&cfg);
     if (!cli) {
+        ha_secure_zero(auth, sizeof(auth));
         set_msg("HTTP 初始化失敗", true);
         return;
     }
@@ -534,7 +523,7 @@ static void fetch_camera_proxy(const char *base_url, const char *token, int slot
                 had_err = true;
             } else {
                 size_t cap = (cl > 0 && cl <= (int64_t)kCamHttpMaxBytes) ? (size_t)cl : kCamHttpMaxBytes;
-                jpg = static_cast<uint8_t *>(heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+                jpg = static_cast<uint8_t *>(muse_eink_util::psram_malloc(cap));
                 if (!jpg) {
                     set_msg("PSRAM 不足", true);
                     had_err = true;
@@ -589,8 +578,7 @@ static void fetch_camera_proxy(const char *base_url, const char *token, int slot
         return;
     }
 
-    uint8_t *pool = static_cast<uint8_t *>(heap_caps_malloc(4096, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!pool) pool = static_cast<uint8_t *>(malloc(4096));
+    uint8_t *pool = static_cast<uint8_t *>(muse_eink_util::psram_malloc(4096));
     if (!pool) {
         free(jpg);
         set_msg("解碼記憶體不足", true);
@@ -622,7 +610,7 @@ static void fetch_camera_proxy(const char *base_url, const char *token, int slot
         return;
     }
 
-    uint8_t *gray = static_cast<uint8_t *>(heap_caps_calloc((size_t)(cw * ch), 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    uint8_t *gray = static_cast<uint8_t *>(muse_eink_util::psram_calloc((size_t)(cw * ch), 1));
     if (!gray) {
         free(pool);
         free(jpg);
@@ -661,6 +649,12 @@ static void ha_worker_task(void *)
 {
     for (;;) {
         while (s_open.load()) {
+            if (!s_poll_req.load(std::memory_order_acquire) &&
+                s_cam_req_slot.load(std::memory_order_acquire) < 0 &&
+                s_cmd_pending.load(std::memory_order_acquire) <= 0) {
+                vTaskDelay(pdMS_TO_TICKS(250));
+                continue;
+            }
         HaCmd cmd = {};
         char base_url[128] = {};
         char token[256] = {};
@@ -681,6 +675,7 @@ static void ha_worker_task(void *)
                     s_rt->cmd_q[s_rt->cmd_head].pending = false;
                     s_rt->cmd_head = (s_rt->cmd_head + 1) % kCmdQueueCap;
                     s_rt->cmd_count--;
+                    s_cmd_pending.store(s_rt->cmd_count, std::memory_order_release);
                 }
             }
             xSemaphoreGive(s_mtx);
@@ -693,6 +688,11 @@ static void ha_worker_task(void *)
             snprintf(path, sizeof(path), "/api/services/%s/%s", cmd.domain, cmd.service);
             int st = 0;
             bool ok = ha_http_request(base_url, token, path, cmd.payload, buf, kHttpBufCap, &st);
+            if (!ok && (st == 400 || st == 500) &&
+                strcmp(cmd.domain, "media_player") == 0 && strcmp(cmd.service, "media_stop") == 0) {
+                snprintf(path, sizeof(path), "/api/services/media_player/media_pause");
+                ok = ha_http_request(base_url, token, path, cmd.payload, buf, kHttpBufCap, &st);
+            }
             if (!ok) {
                 ESP_LOGW(TAG, "HA service %s/%s failed (%d)", cmd.domain, cmd.service, st);
                 if (s_mtx && xSemaphoreTake(s_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
@@ -729,16 +729,27 @@ static void ha_worker_task(void *)
                     int st = 0;
                     if (ha_http_request(base_url, token, path, nullptr, buf, kHttpBufCap, &st)) {
                         HaSlot updated = {};
+                        bool got_slot = false;
                         if (s_mtx && xSemaphoreTake(s_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
-                            if (s_rt) updated = s_rt->slots[i];
+                            if (s_rt) {
+                                updated = s_rt->slots[i];
+                                got_slot = true;
+                            }
                             xSemaphoreGive(s_mtx);
                         }
-                        parse_entity_state(i, buf, strlen(buf), updated);
-                        if (s_mtx && xSemaphoreTake(s_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
-                            if (s_rt) s_rt->slots[i] = updated;
-                            xSemaphoreGive(s_mtx);
+                        if (got_slot) {
+                            parse_entity_state(i, buf, strlen(buf), updated);
+                            if (s_mtx && xSemaphoreTake(s_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
+                                if (s_rt && strcmp(s_rt->slots[i].entity, ents[i]) == 0) {
+                                    s_rt->slots[i] = updated;
+                                }
+                                xSemaphoreGive(s_mtx);
+                            }
+                            ok_cnt++;
                         }
-                        ok_cnt++;
+                    } else if (st == 0) {
+                        /* Transport timeout / host unreachable: abort remaining slots to avoid 32s hang */
+                        break;
                     }
                 }
                 if (s_mtx && xSemaphoreTake(s_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
@@ -749,7 +760,15 @@ static void ha_worker_task(void *)
                     }
                     xSemaphoreGive(s_mtx);
                 }
-                s_last_poll_us = esp_timer_get_time();
+                /* P1-21: exponential backoff (8s -> 24s -> 60s) when HA host is unreachable */
+                if (ok_cnt > 0) {
+                    s_poll_backoff_us.store(kPollIntervalUs, std::memory_order_relaxed);
+                } else {
+                    int64_t cur_bo = s_poll_backoff_us.load(std::memory_order_relaxed);
+                    int64_t nxt_bo = (cur_bo < 24LL * 1000000LL) ? (24LL * 1000000LL) : (60LL * 1000000LL);
+                    s_poll_backoff_us.store(nxt_bo, std::memory_order_relaxed);
+                }
+                s_last_poll_us.store(esp_timer_get_time(), std::memory_order_release);
                 s_fetching.store(false);
                 s_dirty.store(true);
             }
@@ -775,16 +794,18 @@ static void ha_worker_task(void *)
                 continue;
             }
             free_runtime_locked();
+            s_fetching.store(false);
             s_worker_task = nullptr;
             xSemaphoreGive(s_mtx);
+        } else {
+            s_fetching.store(false);
         }
         break;
     }
-    s_fetching.store(false);
     vTaskDelete(nullptr);
 }
 
-static void load_nvs_config(HaRuntime *rt)
+static void load_nvs_config(HaRuntime *rt, bool load_frames = true)
 {
     for (int i = 0; i < kDevSlots; ++i) {
         snprintf(rt->slots[i].entity, sizeof(rt->slots[i].entity), "%s", kDefaultEntities[i]);
@@ -823,38 +844,45 @@ static void load_nvs_config(HaRuntime *rt)
         nvs_close(h);
     }
 
-    int64_t ts[16] = {};
-    rt->frame_count = sticky_push_list_images(rt->frame_paths, ts, 16);
-    rt->frame_idx = 0;
+    (void)load_frames;
 }
 
 void ha_open(void)
 {
-    if (!s_mtx) s_mtx = xSemaphoreCreateMutex();
+    static portMUX_TYPE s_ha_mux = portMUX_INITIALIZER_UNLOCKED;
+    muse_eink_util::ensure_mutex(s_mtx, s_ha_mux);
 
     xSemaphoreTake(s_mtx, portMAX_DELAY);
     if (!s_rt) {
-        s_rt = static_cast<HaRuntime *>(heap_caps_calloc(1, sizeof(HaRuntime), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        s_rt = static_cast<HaRuntime *>(muse_eink_util::psram_calloc(1, sizeof(HaRuntime)));
         if (!s_rt) s_rt = static_cast<HaRuntime *>(calloc(1, sizeof(HaRuntime)));
         if (s_rt) {
-            s_rt->http_buf = static_cast<char *>(heap_caps_malloc(kHttpBufCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-            if (!s_rt->http_buf) s_rt->http_buf = static_cast<char *>(malloc(kHttpBufCap));
+            s_rt->http_buf = static_cast<char *>(muse_eink_util::psram_malloc(kHttpBufCap));
             s_rt->subpage_dev = -1;
             s_rt->page = 0;
             snprintf(s_rt->status_msg, sizeof(s_rt->status_msg), "連線檢查中...");
             load_nvs_config(s_rt);
         }
     }
-    xSemaphoreGive(s_mtx);
-
+    if (s_rt && !s_rt->http_buf) {
+        s_rt->http_buf = static_cast<char *>(muse_eink_util::psram_malloc(kHttpBufCap));
+    }
+    const bool buf_ready = (s_rt && s_rt->http_buf);
     s_open.store(true);
     s_dirty.store(false);
-    s_poll_req.store(true);
+    s_poll_req.store(buf_ready);
     s_last_poll_us = 0;
-
-    if (!s_worker_task) {
-        xTaskCreatePinnedToCore(ha_worker_task, "ha_rest", 10240, nullptr, 3, &s_worker_task, 1);
+    s_poll_backoff_us.store(kPollIntervalUs, std::memory_order_relaxed);
+    if (!buf_ready) {
+        if (s_rt) snprintf(s_rt->status_msg, sizeof(s_rt->status_msg), "記憶體不足，無法連線");
+    } else if (!s_worker_task) {
+        if (xTaskCreatePinnedToCore(ha_worker_task, "ha_rest", 10240, nullptr, 3, &s_worker_task, 1) != pdPASS) {
+            s_worker_task = nullptr;
+            if (s_rt) snprintf(s_rt->status_msg, sizeof(s_rt->status_msg), "背景任務啟動失敗");
+        }
     }
+    xSemaphoreGive(s_mtx);
+
     navigation_changed();
     request_draw();
 }
@@ -876,6 +904,16 @@ void ha_close(void)
 
 bool ha_is_open(void) { return s_open.load(); }
 
+bool ha_has_token(void)
+{
+    nvs_handle_t h = 0;
+    if (nvs_open(kNvsNs, NVS_READONLY, &h) != ESP_OK) return false;
+    size_t len = 0;
+    esp_err_t e = nvs_get_str(h, "ha_token", nullptr, &len);
+    nvs_close(h);
+    return (e == ESP_OK && len > 1u);
+}
+
 static void queue_service(const char *domain, const char *service, const char *payload)
 {
     if (!s_mtx || xSemaphoreTake(s_mtx, pdMS_TO_TICKS(50)) != pdTRUE) return;
@@ -888,6 +926,7 @@ static void queue_service(const char *domain, const char *service, const char *p
             slot.pending = true;
             s_rt->cmd_tail = (s_rt->cmd_tail + 1) % kCmdQueueCap;
             s_rt->cmd_count++;
+            s_cmd_pending.store(s_rt->cmd_count, std::memory_order_release);
         } else {
             ESP_LOGW(TAG, "HA cmd queue full, dropping %s/%s", domain, service);
         }
@@ -900,12 +939,23 @@ static constexpr int kHeaderH = 66;
 
 static void draw_circle_ring(freeink::ui::DisplayTarget *t, int cx, int cy, int r, int thick, Color c)
 {
+    if (!t || r < 0 || thick <= 0) return;
     Paint p = Paint::solid(c);
+    const int r2 = r * r;
+    const int ri = r - thick;
+    const int ri2 = (ri > 0) ? (ri * ri) : 0;
     for (int y = -r; y <= r; ++y) {
-        for (int x = -r; x <= r; ++x) {
-            int d2 = x * x + y * y;
-            if (d2 <= r * r && d2 >= (r - thick) * (r - thick)) {
-                t->fill(Rect{(int16_t)(cx + x), (int16_t)(cy + y), 1, 1}, p);
+        const int y2 = y * y;
+        int run_start = 0;
+        bool in_run = false;
+        for (int x = -r; x <= r + 1; ++x) {
+            const bool hit = (x <= r) && ((x * x + y2) <= r2) && ((x * x + y2) >= ri2);
+            if (hit && !in_run) {
+                run_start = x;
+                in_run = true;
+            } else if (!hit && in_run) {
+                t->fill(Rect{(int16_t)(cx + run_start), (int16_t)(cy + y), (int16_t)(x - run_start), 1}, p);
+                in_run = false;
             }
         }
     }
@@ -1101,7 +1151,7 @@ static void draw_fan_icon(freeink::ui::DisplayTarget *t, int cx, int cy, int r, 
     }
 }
 
-static void draw_speaker_icon(freeink::ui::DisplayTarget *t, int cx, int cy, int r, bool is_on, int pct)
+static void draw_speaker_icon(freeink::ui::DisplayTarget *t, int cx, int cy, int r, bool is_on, int pct, bool online)
 {
     Paint ink = Paint::solid(Color::Black);
     int clamped = std::clamp(pct, 0, 100);
@@ -1116,7 +1166,7 @@ static void draw_speaker_icon(freeink::ui::DisplayTarget *t, int cx, int cy, int
         t->fill(Rect{(int16_t)(sx - 2 + i), (int16_t)(sy - half_h), 2, (int16_t)(half_h * 2)}, ink);
     }
     /* Sound wave arcs or mute slash */
-    if (!is_on || clamped == 0) {
+    if (!online || !is_on || clamped == 0) {
         int mx = sx + 22;
         t->line(freeink::ui::Point{(int16_t)(mx - 7), (int16_t)(sy - 7)},
                 freeink::ui::Point{(int16_t)(mx + 7), (int16_t)(sy + 7)}, 3, ink);
@@ -1142,11 +1192,49 @@ static void draw_speaker_icon(freeink::ui::DisplayTarget *t, int cx, int cy, int
             }
         }
     }
-    /* Crisp volume text directly below speaker symbol */
+    /* NEW-UX-6: hide stale default "40%" when speaker is offline/unpolled */
     char vbuf[16];
-    if (clamped > 0) snprintf(vbuf, sizeof(vbuf), "%d%%", clamped);
+    if (!online) snprintf(vbuf, sizeof(vbuf), "--");
+    else if (clamped > 0) snprintf(vbuf, sizeof(vbuf), "%d%%", clamped);
     else snprintf(vbuf, sizeof(vbuf), "靜音");
     draw_text_centered(cx, cy + r - 12, FONT_M20, vbuf, Color::Black);
+}
+
+/* NEW-UX-6: dedicated push-button icon for input_button/button/script (not toggle switch) */
+static void draw_button_icon(freeink::ui::DisplayTarget *t, int cx, int cy, int r)
+{
+    Paint ink = Paint::solid(Color::Black);
+    int rr = std::max(18, r - 6);
+    draw_circle_ring(t, cx, cy, rr, 3, Color::Black);
+    draw_circle_ring(t, cx, cy, rr - 7, 2, Color::Black);
+    /* Crisp centered play/trigger triangle */
+    for (int dx = -6; dx <= 8; ++dx) {
+        int hh = std::max(1, (8 - dx) * 9 / 14);
+        t->fill(Rect{(int16_t)(cx + dx), (int16_t)(cy - hh), 1, (int16_t)(hh * 2 + 1)}, ink);
+    }
+}
+
+/* NEW-UX-6: dedicated mode-list icon for input_select (not toggle switch) */
+static void draw_mode_select_icon(freeink::ui::DisplayTarget *t, int cx, int cy, int r, const char *opt)
+{
+    Paint ink = Paint::solid(Color::Black);
+    const int bw = std::max(54, r * 2);
+    const int bh = 34;
+    const int bx = cx - bw / 2;
+    const int by = cy - bh / 2;
+    t->stroke(Rect{(int16_t)bx, (int16_t)by, (int16_t)bw, (int16_t)bh}, ink, 2, 8);
+    if (opt && opt[0]) {
+        char fit[24];
+        fit_utf8_text(FONT_M16, opt, bw - 12, fit, sizeof(fit));
+        draw_text_centered(cx, cy - line_height(FONT_M16) / 2, FONT_M16, fit, Color::Black);
+    } else {
+        /* 3 horizontal mode bars with dot bullets */
+        for (int i = -1; i <= 1; ++i) {
+            int ly = cy + i * 8;
+            t->fill(Rect{(int16_t)(cx - 16), (int16_t)(ly - 1), 4, 3}, ink);
+            t->fill(Rect{(int16_t)(cx - 8), (int16_t)(ly - 1), 24, 2}, ink);
+        }
+    }
 }
 
 static void draw_switch_icon(freeink::ui::DisplayTarget *t, int cx, int cy, bool is_on)
@@ -1187,27 +1275,6 @@ static void draw_slider_icon(freeink::ui::DisplayTarget *t, int cx, int cy)
         t->fill(Rect{(int16_t)(kx - 4), (int16_t)(ly - 4), 8, 8}, white);
         t->stroke(Rect{(int16_t)(kx - 4), (int16_t)(ly - 4), 8, 8}, ink, 2, 3);
     }
-}
-
-static void draw_vec_refresh(freeink::ui::DisplayTarget *t, int cx, int cy, int r)
-{
-    Paint ink = Paint::solid(Color::Black);
-    for (int i = 0; i < 36; ++i) {
-        float a = -0.35f + (float)i * 4.85f / 36.0f;
-        int x = cx + (int)lroundf((float)r * cosf(a));
-        int y = cy + (int)lroundf((float)r * sinf(a));
-        t->fill(Rect{(int16_t)(x - 1), (int16_t)(y - 1), 2, 2}, ink);
-    }
-    t->line(freeink::ui::Point{(int16_t)(cx + r - 2), (int16_t)(cy - 9)},
-            freeink::ui::Point{(int16_t)(cx + r + 1), (int16_t)(cy - 2)}, 2, ink);
-    t->line(freeink::ui::Point{(int16_t)(cx + r + 1), (int16_t)(cy - 2)},
-            freeink::ui::Point{(int16_t)(cx + r - 7), (int16_t)(cy - 2)}, 2, ink);
-}
-
-static const char *basename_of(const char *p)
-{
-    const char *s = strrchr(p, '/');
-    return s ? (s + 1) : p;
 }
 
 static void draw_subpage(freeink::ui::DisplayTarget *t, int W, int H, const HaRuntime &rt)
@@ -1309,7 +1376,7 @@ static void draw_subpage(freeink::ui::DisplayTarget *t, int W, int H, const HaRu
             draw_text_centered(mx + mw / 2, my + 20, FONT_M28, m_lbl[m],
                                m_act[m] ? Color::White : Color::Black);
         }
-    } else if (kind == HaKind::Switch) {
+    } else if (kind == HaKind::Switch || kind == HaKind::InputBoolean) {
         snprintf(b1, sizeof(b1), "開關狀態：%s", s.unavailable ? "離線" : (s.is_on ? "開啟" : "關閉"));
         draw_text(28, kHeaderH + 28, FONT_M28, b1);
         draw_text(28, kHeaderH + 74, FONT_M20, s.entity);
@@ -1422,13 +1489,53 @@ void ha_screen(Screen &screen)
     if (!t) return;
     const int W = g_w, H = g_h;
     Paint ink = Paint::solid(Color::Black);
-    t->fill(Rect{0, 0, (int16_t)W, (int16_t)H}, Paint::solid(Color::White));
 
-    HaRuntime snap = {};
+    /* Allocate scratch snapshot off-stack (avoids ~6.2 KB HaRuntime stack copy) and never copy ha_token/cmd_q/frame_paths */
+    auto *snap_ptr = static_cast<HaRuntime *>(muse_eink_util::psram_calloc(1, sizeof(HaRuntime)));
+    if (!snap_ptr) snap_ptr = static_cast<HaRuntime *>(calloc(1, sizeof(HaRuntime)));
+    if (!snap_ptr) return;
+    struct SnapGuard {
+        HaRuntime *rt;
+        uint8_t *cam_copy;
+        ~SnapGuard() {
+            if (cam_copy) free(cam_copy);
+            if (rt) free(rt);
+        }
+    } guard{snap_ptr, nullptr};
+    HaRuntime &snap = *snap_ptr;
+    snap.subpage_dev = -1;
+    snap.cam_slot = -1;
+
+    bool got_snap = false;
     if (s_mtx && xSemaphoreTake(s_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
-        if (s_rt) snap = *s_rt;
+        if (s_rt) {
+            memcpy(snap.slots, s_rt->slots, sizeof(snap.slots));
+            memcpy(snap.status_msg, s_rt->status_msg, sizeof(snap.status_msg));
+            snap.page = s_rt->page;
+            snap.subpage_dev = s_rt->subpage_dev;
+            snap.cam_slot = s_rt->cam_slot;
+            memcpy(snap.cam_msg, s_rt->cam_msg, sizeof(snap.cam_msg));
+            /* Copy cam_gray bytes while holding s_mtx to prevent UAF if background task frees s_rt->cam_gray */
+            if (s_rt->subpage_dev >= 0 && s_rt->subpage_dev < kDevSlots &&
+                s_rt->cam_gray && s_rt->cam_slot == s_rt->subpage_dev &&
+                s_rt->cam_w > 0 && s_rt->cam_h > 0 &&
+                s_rt->cam_w <= 512 && s_rt->cam_h <= 512) {
+                const size_t cam_bytes = (size_t)s_rt->cam_w * (size_t)s_rt->cam_h;
+                auto *cc = static_cast<uint8_t *>(muse_eink_util::psram_malloc(cam_bytes));
+                if (cc) {
+                    memcpy(cc, s_rt->cam_gray, cam_bytes);
+                    guard.cam_copy = cc;
+                    snap.cam_gray = cc;
+                    snap.cam_w = s_rt->cam_w;
+                    snap.cam_h = s_rt->cam_h;
+                }
+            }
+            got_snap = true;
+        }
         xSemaphoreGive(s_mtx);
     }
+    if (!got_snap) return;  /* preserve last valid e-ink frame instead of flashing blank tiles */
+    t->fill(Rect{0, 0, (int16_t)W, (int16_t)H}, Paint::solid(Color::White));
 
     if (snap.subpage_dev >= 0) {
         draw_subpage(t, W, H, snap);
@@ -1472,21 +1579,27 @@ void ha_screen(Screen &screen)
         const int main_h = land ? bh : (bh * 3) / 4;
         const HaKind ckind = slot_kind(s.entity);
         auto draw_unified_icon = [&](int icx, int icy, int ir) {
+            const bool online = (s.valid && !s.unavailable);
             if (ckind == HaKind::Light) draw_bulb_icon(t, icx, icy, ir, s.is_on, s.pct);
             else if (ckind == HaKind::Fan) draw_fan_icon(t, icx, icy, ir, s.is_on, s.pct, s.extra_flg != 0);
             else if (ckind == HaKind::Switch || ckind == HaKind::InputBoolean) draw_switch_icon(t, icx, icy, s.is_on);
             else if (ckind == HaKind::Camera) draw_frame_icon(t, icx, icy, ir > 4 ? ir - 4 : ir);
-            else if (ckind == HaKind::Button || ckind == HaKind::Script || ckind == HaKind::InputSelect) draw_switch_icon(t, icx, icy, !s.unavailable);
-            else draw_speaker_icon(t, icx, icy, ir, s.is_on, s.pct);
+            else if (ckind == HaKind::Button || ckind == HaKind::Script) draw_button_icon(t, icx, icy, ir);
+            else if (ckind == HaKind::InputSelect) draw_mode_select_icon(t, icx, icy, ir, online ? s.cur_option : "");
+            else draw_speaker_icon(t, icx, icy, ir, s.is_on, s.pct, online);
         };
         char short_lbl[24];
         ha_short_label_2chars(s.label, short_lbl, sizeof(short_lbl));
         if (land) {
             draw_unified_icon(bx + 52, by + bh / 2 - 4, 30);
-            draw_cjk_scaled_centered(bx + 88 + (main_w - 96) / 2, by + bh / 2, 62, short_lbl, Color::Black, 4);
+            const uint16_t lpx = 46;
+            draw_text_centered_sized(bx + 88 + (main_w - 96) / 2, by + (bh - line_height_sized(lpx)) / 2,
+                                     lpx, short_lbl, Color::Black);
         } else {
             draw_unified_icon(bx + bw / 2, by + 60, 34);
-            draw_cjk_scaled_centered(bx + bw / 2, by + 168, 76, short_lbl, Color::Black, 4);
+            const uint16_t lpx = 56;
+            draw_text_centered_sized(bx + bw / 2, by + 168 - line_height_sized(lpx) / 2,
+                                     lpx, short_lbl, Color::Black);
         }
 
         if (land) {
@@ -1515,6 +1628,27 @@ void ha_screen(Screen &screen)
     }
 }
 
+static void queue_service_obj(const char *domain, const char *service, cJSON *obj)
+{
+    if (!obj) return;
+    char *s = cJSON_PrintUnformatted(obj);
+    cJSON_Delete(obj);
+    if (!s) return;
+    if (strlen(s) < sizeof(HaCmd::payload)) {
+        queue_service(domain, service, s);
+    }
+    cJSON_free(s);
+}
+
+static void queue_entity_service(const char *domain, const char *service, const char *entity)
+{
+    if (!entity || !entity[0]) return;
+    cJSON *obj = cJSON_CreateObject();
+    if (!obj) return;
+    cJSON_AddStringToObject(obj, "entity_id", entity);
+    queue_service_obj(domain, service, obj);
+}
+
 bool ha_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us)
 {
     (void)now_us;
@@ -1541,21 +1675,24 @@ bool ha_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us)
         if (y <= kHeaderH && x >= W - 110) {
             if (s_mtx && xSemaphoreTake(s_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
                 if (s_rt) {
-                    s_rt->slots[sub].is_on = !s_rt->slots[sub].is_on;
                     snprintf(ent, sizeof(ent), "%s", s_rt->slots[sub].entity);
+                    const HaKind hk = slot_kind(ent);
+                    if (hk != HaKind::Camera && hk != HaKind::Button && hk != HaKind::Script && hk != HaKind::InputSelect) {
+                        s_rt->slots[sub].is_on = !s_rt->slots[sub].is_on;
+                    }
                 }
                 xSemaphoreGive(s_mtx);
             }
-            const HaKind skind = slot_kind(ent);
-            if (skind == HaKind::Camera) {
-                s_cam_req_slot.store(sub);
-            } else {
-                char pl[96];
-                snprintf(pl, sizeof(pl), "{\"entity_id\":\"%s\"}", ent);
-                const char *ssvc = (skind == HaKind::MediaPlayer) ? "media_play_pause"
-                                 : (skind == HaKind::Button) ? "press"
-                                 : (skind == HaKind::Script) ? "turn_on" : "toggle";
-                queue_service(slot_domain(skind, ent), ssvc, pl);
+            if (ent[0]) {
+                const HaKind skind = slot_kind(ent);
+                if (skind == HaKind::Camera) {
+                    s_cam_req_slot.store(sub);
+                } else if (skind != HaKind::InputSelect) {
+                    const char *ssvc = (skind == HaKind::MediaPlayer) ? "media_play_pause"
+                                     : (skind == HaKind::Button) ? "press"
+                                     : (skind == HaKind::Script) ? "turn_on" : "toggle";
+                    queue_entity_service(slot_domain(skind, ent), ssvc, ent);
+                }
             }
             request_draw();
             return true;
@@ -1578,9 +1715,14 @@ bool ha_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us)
                     }
                     xSemaphoreGive(s_mtx);
                 }
-                char pl[128];
-                snprintf(pl, sizeof(pl), "{\"entity_id\":\"%s\",\"brightness_pct\":%d}", ent, pct);
-                queue_service("light", "turn_on", pl);
+                if (ent[0]) {
+                    cJSON *obj = cJSON_CreateObject();
+                    if (obj) {
+                        cJSON_AddStringToObject(obj, "entity_id", ent);
+                        cJSON_AddNumberToObject(obj, "brightness_pct", pct);
+                        queue_service_obj("light", "turn_on", obj);
+                    }
+                }
                 request_draw();
                 return true;
             }
@@ -1599,9 +1741,14 @@ bool ha_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us)
                     }
                     xSemaphoreGive(s_mtx);
                 }
-                char pl[128];
-                snprintf(pl, sizeof(pl), "{\"entity_id\":\"%s\",\"color_temp_kelvin\":%d}", ent, kelvin);
-                queue_service("light", "turn_on", pl);
+                if (ent[0]) {
+                    cJSON *obj = cJSON_CreateObject();
+                    if (obj) {
+                        cJSON_AddStringToObject(obj, "entity_id", ent);
+                        cJSON_AddNumberToObject(obj, "color_temp_kelvin", kelvin);
+                        queue_service_obj("light", "turn_on", obj);
+                    }
+                }
                 request_draw();
                 return true;
             }
@@ -1622,17 +1769,20 @@ bool ha_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us)
                     }
                     xSemaphoreGive(s_mtx);
                 }
-                char pl[160];
-                if (pr.is_rgb) {
-                    snprintf(pl, sizeof(pl),
-                             "{\"entity_id\":\"%s\",\"brightness_pct\":%d,\"rgb_color\":[%u,%u,%u]}",
-                             ent, pr.pct, (unsigned)pr.r, (unsigned)pr.g, (unsigned)pr.b);
-                } else {
-                    snprintf(pl, sizeof(pl),
-                             "{\"entity_id\":\"%s\",\"brightness_pct\":%d,\"color_temp_kelvin\":%d}",
-                             ent, pr.pct, pr.kelvin);
+                if (ent[0]) {
+                    cJSON *obj = cJSON_CreateObject();
+                    if (obj) {
+                        cJSON_AddStringToObject(obj, "entity_id", ent);
+                        cJSON_AddNumberToObject(obj, "brightness_pct", pr.pct);
+                        if (pr.is_rgb) {
+                            int rgb[3] = {(int)pr.r, (int)pr.g, (int)pr.b};
+                            cJSON_AddItemToObject(obj, "rgb_color", cJSON_CreateIntArray(rgb, 3));
+                        } else {
+                            cJSON_AddNumberToObject(obj, "color_temp_kelvin", pr.kelvin);
+                        }
+                        queue_service_obj("light", "turn_on", obj);
+                    }
                 }
-                queue_service("light", "turn_on", pl);
                 request_draw();
                 return true;
             }
@@ -1650,9 +1800,14 @@ bool ha_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us)
                     }
                     xSemaphoreGive(s_mtx);
                 }
-                char pl[128];
-                snprintf(pl, sizeof(pl), "{\"entity_id\":\"%s\",\"percentage\":%d}", ent, pct);
-                queue_service("fan", "set_percentage", pl);
+                if (ent[0]) {
+                    cJSON *obj = cJSON_CreateObject();
+                    if (obj) {
+                        cJSON_AddStringToObject(obj, "entity_id", ent);
+                        cJSON_AddNumberToObject(obj, "percentage", pct);
+                        queue_service_obj("fan", "set_percentage", obj);
+                    }
+                }
                 request_draw();
                 return true;
             }
@@ -1669,9 +1824,14 @@ bool ha_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us)
                     }
                     xSemaphoreGive(s_mtx);
                 }
-                char pl[128];
-                snprintf(pl, sizeof(pl), "{\"entity_id\":\"%s\",\"percentage\":%d}", ent, pct);
-                queue_service("fan", "set_percentage", pl);
+                if (ent[0]) {
+                    cJSON *obj = cJSON_CreateObject();
+                    if (obj) {
+                        cJSON_AddStringToObject(obj, "entity_id", ent);
+                        cJSON_AddNumberToObject(obj, "percentage", pct);
+                        queue_service_obj("fan", "set_percentage", obj);
+                    }
+                }
                 request_draw();
                 return true;
             }
@@ -1698,13 +1858,22 @@ bool ha_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us)
                     }
                     xSemaphoreGive(s_mtx);
                 }
-                char pl[128];
-                if ((m == 0 || m == 1) && chosen_pm[0]) {
-                    snprintf(pl, sizeof(pl), "{\"entity_id\":\"%s\",\"preset_mode\":\"%s\"}", ent, chosen_pm);
-                    queue_service("fan", "set_preset_mode", pl);
-                } else if (m == 2) {
-                    snprintf(pl, sizeof(pl), "{\"entity_id\":\"%s\",\"oscillating\":%s}", ent, osc ? "true" : "false");
-                    queue_service("fan", "oscillate", pl);
+                if (ent[0]) {
+                    if ((m == 0 || m == 1) && chosen_pm[0]) {
+                        cJSON *obj = cJSON_CreateObject();
+                        if (obj) {
+                            cJSON_AddStringToObject(obj, "entity_id", ent);
+                            cJSON_AddStringToObject(obj, "preset_mode", chosen_pm);
+                            queue_service_obj("fan", "set_preset_mode", obj);
+                        }
+                    } else if (m == 2) {
+                        cJSON *obj = cJSON_CreateObject();
+                        if (obj) {
+                            cJSON_AddStringToObject(obj, "entity_id", ent);
+                            cJSON_AddBoolToObject(obj, "oscillating", osc);
+                            queue_service_obj("fan", "oscillate", obj);
+                        }
+                    }
                 }
                 request_draw();
                 return true;
@@ -1712,19 +1881,19 @@ bool ha_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us)
             return true;
         }
 
-        if (sub_kind == HaKind::Switch) {
+        if (sub_kind == HaKind::Switch || sub_kind == HaKind::InputBoolean) {
             if (y >= kHeaderH + 132 && y <= kHeaderH + 244 && x >= 24 && x <= W - 24) {
-                char ent[64] = {};
+                char sw_ent[64] = {};
                 if (s_mtx && xSemaphoreTake(s_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
                     if (s_rt) {
                         s_rt->slots[sub].is_on = !s_rt->slots[sub].is_on;
-                        snprintf(ent, sizeof(ent), "%s", s_rt->slots[sub].entity);
+                        snprintf(sw_ent, sizeof(sw_ent), "%s", s_rt->slots[sub].entity);
                     }
                     xSemaphoreGive(s_mtx);
                 }
-                char pl[96];
-                snprintf(pl, sizeof(pl), "{\"entity_id\":\"%s\"}", ent);
-                queue_service("switch", "toggle", pl);
+                if (sw_ent[0]) {
+                    queue_entity_service(slot_domain(sub_kind, sw_ent), "toggle", sw_ent);
+                }
                 request_draw();
             }
             return true;
@@ -1750,10 +1919,13 @@ bool ha_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us)
                 }
                 xSemaphoreGive(s_mtx);
             }
-            if (chosen[0]) {
-                char pl[128];
-                snprintf(pl, sizeof(pl), "{\"entity_id\":\"%s\",\"option\":\"%s\"}", ent, chosen);
-                queue_service("input_select", "select_option", pl);
+            if (ent[0] && chosen[0]) {
+                cJSON *obj = cJSON_CreateObject();
+                if (obj) {
+                    cJSON_AddStringToObject(obj, "entity_id", ent);
+                    cJSON_AddStringToObject(obj, "option", chosen);
+                    queue_service_obj("input_select", "select_option", obj);
+                }
                 request_draw();
             }
             return true;
@@ -1778,9 +1950,9 @@ bool ha_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us)
                     if (s_rt) snprintf(ent, sizeof(ent), "%s", s_rt->slots[sub].entity);
                     xSemaphoreGive(s_mtx);
                 }
-                char pl[96];
-                snprintf(pl, sizeof(pl), "{\"entity_id\":\"%s\"}", ent);
-                queue_service(slot_domain(sub_kind, ent), sub_kind == HaKind::Button ? "press" : "turn_on", pl);
+                if (ent[0]) {
+                    queue_entity_service(slot_domain(sub_kind, ent), sub_kind == HaKind::Button ? "press" : "turn_on", ent);
+                }
                 request_draw();
             }
             return true;
@@ -1795,12 +1967,12 @@ bool ha_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us)
                 }
                 xSemaphoreGive(s_mtx);
             }
-            char pl[96];
-            snprintf(pl, sizeof(pl), "{\"entity_id\":\"%s\"}", ent);
-            const char *tsvc = (i == 0) ? "media_previous_track"
-                             : (i == 1) ? "media_play_pause"
-                             : (i == 2) ? "media_stop" : "media_next_track";
-            queue_service("media_player", tsvc, pl);
+            if (ent[0]) {
+                const char *tsvc = (i == 0) ? "media_previous_track"
+                                 : (i == 1) ? "media_play_pause"
+                                 : (i == 2) ? "media_stop" : "media_next_track";
+                queue_entity_service("media_player", tsvc, ent);
+            }
             request_draw();
             return true;
         }
@@ -1813,9 +1985,14 @@ bool ha_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us)
                 }
                 xSemaphoreGive(s_mtx);
             }
-            char pl[128];
-            snprintf(pl, sizeof(pl), "{\"entity_id\":\"%s\",\"volume_level\":%.2f}", ent, pct / 100.0);
-            queue_service("media_player", "volume_set", pl);
+            if (ent[0]) {
+                cJSON *obj = cJSON_CreateObject();
+                if (obj) {
+                    cJSON_AddStringToObject(obj, "entity_id", ent);
+                    cJSON_AddNumberToObject(obj, "volume_level", pct / 100.0);
+                    queue_service_obj("media_player", "volume_set", obj);
+                }
+            }
             request_draw();
             return true;
         }
@@ -1835,13 +2012,18 @@ bool ha_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us)
                 }
                 xSemaphoreGive(s_mtx);
             }
-            char pl[128];
-            if (i == 1) {
-                snprintf(pl, sizeof(pl), "{\"entity_id\":\"%s\",\"is_volume_muted\":%s}", ent, muted ? "true" : "false");
-                queue_service("media_player", "volume_mute", pl);
-            } else {
-                snprintf(pl, sizeof(pl), "{\"entity_id\":\"%s\",\"volume_level\":%.2f}", ent, pct / 100.0);
-                queue_service("media_player", "volume_set", pl);
+            if (ent[0]) {
+                cJSON *obj = cJSON_CreateObject();
+                if (obj) {
+                    cJSON_AddStringToObject(obj, "entity_id", ent);
+                    if (i == 1) {
+                        cJSON_AddBoolToObject(obj, "is_volume_muted", muted);
+                        queue_service_obj("media_player", "volume_mute", obj);
+                    } else {
+                        cJSON_AddNumberToObject(obj, "volume_level", pct / 100.0);
+                        queue_service_obj("media_player", "volume_set", obj);
+                    }
+                }
             }
             request_draw();
             return true;
@@ -1923,7 +2105,8 @@ bool ha_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us)
             if (configured) {
                 snprintf(ent, sizeof(ent), "%s", s_rt->slots[idx].entity);
                 const HaKind k_tap = slot_kind(ent);
-                if (k_tap != HaKind::Camera && k_tap != HaKind::Button && k_tap != HaKind::Script) {
+                if (k_tap != HaKind::Camera && k_tap != HaKind::Button &&
+                    k_tap != HaKind::Script && k_tap != HaKind::InputSelect) {
                     s_rt->slots[idx].is_on = !s_rt->slots[idx].is_on;
                 }
             } else {
@@ -1932,12 +2115,10 @@ bool ha_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us)
         }
         xSemaphoreGive(s_mtx);
     }
-    if (!configured) {
+    if (!configured || !ent[0]) {
         request_draw();
         return true;
     }
-    char pl[96];
-    snprintf(pl, sizeof(pl), "{\"entity_id\":\"%s\"}", ent);
     const HaKind mkind = slot_kind(ent);
     if (mkind == HaKind::Camera) {
         if (s_mtx && xSemaphoreTake(s_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
@@ -1950,11 +2131,16 @@ bool ha_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us)
             xSemaphoreGive(s_mtx);
         }
         s_cam_req_slot.store(idx);
+    } else if (mkind == HaKind::InputSelect) {
+        if (s_mtx && xSemaphoreTake(s_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
+            if (s_rt) s_rt->subpage_dev = idx;
+            xSemaphoreGive(s_mtx);
+        }
     } else {
         const char *msvc = (mkind == HaKind::MediaPlayer) ? "media_play_pause"
                          : (mkind == HaKind::Button) ? "press"
                          : (mkind == HaKind::Script) ? "turn_on" : "toggle";
-        queue_service(slot_domain(mkind, ent), msvc, pl);
+        queue_entity_service(slot_domain(mkind, ent), msvc, ent);
     }
     request_draw();
     return true;
@@ -1963,8 +2149,9 @@ bool ha_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us)
 bool ha_tick(void)
 {
     if (!s_open.load()) return false;
-    if (!s_fetching.load() && s_last_poll_us > 0) {
-        if (esp_timer_get_time() - s_last_poll_us >= kPollIntervalUs) {
+    if (!s_fetching.load()) {
+        int64_t lp = s_last_poll_us.load(std::memory_order_acquire);
+        if (lp > 0 && esp_timer_get_time() - lp >= s_poll_backoff_us.load(std::memory_order_relaxed)) {
             s_poll_req.store(true);
         }
     }
@@ -2059,20 +2246,19 @@ static size_t ha_csv_escape_field(const char *src, char *dst, size_t dst_cap)
 extern "C" cJSON *muse_eink_ha_list_json_opts(bool compact)
 {
     using namespace muse_eink;
-    auto *tmp = static_cast<HaRuntime *>(heap_caps_calloc(1, sizeof(HaRuntime), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    auto *tmp = static_cast<HaRuntime *>(muse_eink_util::psram_calloc(1, sizeof(HaRuntime)));
     if (!tmp) tmp = static_cast<HaRuntime *>(calloc(1, sizeof(HaRuntime)));
     if (!tmp) return nullptr;
-    load_nvs_config(tmp);
+    load_nvs_config(tmp, false);
 
     cJSON *out = cJSON_CreateObject();
-    if (!out) { free(tmp); return nullptr; }
+    if (!out) { ha_secure_zero(tmp->ha_token, sizeof(tmp->ha_token)); free(tmp); return nullptr; }
     const bool cfg = (tmp->ha_url[0] != '\0' && tmp->ha_token[0] != '\0');
     cJSON_AddNumberToObject(out, "cfg", cfg ? 1 : 0);
 
     char *hbuf = nullptr;
     if (cfg) {
-        hbuf = static_cast<char *>(heap_caps_malloc(kHttpBufCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-        if (!hbuf) hbuf = static_cast<char *>(malloc(kHttpBufCap));
+        hbuf = static_cast<char *>(muse_eink_util::psram_malloc(kHttpBufCap));
     }
 
     static constexpr int64_t kHaListBudgetUs = 6500000LL; // stay under 10s Link Session RPC deadline
@@ -2087,7 +2273,12 @@ extern "C" cJSON *muse_eink_ha_list_json_opts(bool compact)
     if (compact) {
         static const char *const kCols[] = {"i", "k", "n", "o", "p", "K"};
         cols = cJSON_CreateArray();
-        for (const char *col : kCols) cJSON_AddItemToArray(cols, cJSON_CreateString(col));
+        if (cols) {
+            for (const char *col : kCols) {
+                cJSON *cs = cJSON_CreateString(col);
+                if (cs && !cJSON_AddItemToArray(cols, cs)) cJSON_Delete(cs);
+            }
+        }
         rows = cJSON_CreateArray();
     }
     char csv[768];
@@ -2111,18 +2302,25 @@ extern "C" cJSON *muse_eink_ha_list_json_opts(bool compact)
                 }
             }
         }
-        if (compact && rows) {
-            cJSON *jr = cJSON_CreateArray();
-            cJSON_AddItemToArray(jr, cJSON_CreateNumber(i));
-            cJSON_AddItemToArray(jr, cJSON_CreateString(slot_domain(slot_kind(slot.entity))));
-            cJSON_AddItemToArray(jr, cJSON_CreateString(slot.label));
-            cJSON_AddItemToArray(jr, cJSON_CreateNumber(slot.is_on ? 1 : 0));
-            cJSON_AddItemToArray(jr, cJSON_CreateNumber(slot.pct));
-            if (slot_kind(slot.entity) == HaKind::Light)
-                cJSON_AddItemToArray(jr, cJSON_CreateNumber(slot.kelvin));
-            else
-                cJSON_AddItemToArray(jr, cJSON_CreateNull());
-            cJSON_AddItemToArray(rows, jr);
+        if (compact) {
+            if (rows) {
+                cJSON *jr = cJSON_CreateArray();
+                if (jr) {
+                    auto push_item = [jr](cJSON *it) {
+                        if (it && !cJSON_AddItemToArray(jr, it)) cJSON_Delete(it);
+                    };
+                    push_item(cJSON_CreateNumber(i));
+                    push_item(cJSON_CreateString(slot_domain(slot_kind(slot.entity), slot.entity)));
+                    push_item(cJSON_CreateString(slot.label));
+                    push_item(cJSON_CreateNumber(slot.is_on ? 1 : 0));
+                    push_item(cJSON_CreateNumber(slot.pct));
+                    if (slot_kind(slot.entity) == HaKind::Light)
+                        push_item(cJSON_CreateNumber(slot.kelvin));
+                    else
+                        push_item(cJSON_CreateNull());
+                    if (!cJSON_AddItemToArray(rows, jr)) cJSON_Delete(jr);
+                }
+            }
         } else {
             char esc_label[64];
             ha_csv_escape_field(slot.label, esc_label, sizeof(esc_label));
@@ -2130,11 +2328,11 @@ extern "C" cJSON *muse_eink_ha_list_json_opts(bool compact)
             int n = 0;
             if (slot_kind(slot.entity) == HaKind::Light) {
                 n = snprintf(row, sizeof(row), "\n%d,%s,%s,%d,%d,%d",
-                             i, slot_domain(slot_kind(slot.entity)), esc_label,
+                             i, slot_domain(slot_kind(slot.entity), slot.entity), esc_label,
                              slot.is_on ? 1 : 0, slot.pct, slot.kelvin);
             } else {
                 n = snprintf(row, sizeof(row), "\n%d,%s,%s,%d,%d,",
-                             i, slot_domain(slot_kind(slot.entity)), esc_label,
+                             i, slot_domain(slot_kind(slot.entity), slot.entity), esc_label,
                              slot.is_on ? 1 : 0, slot.pct);
             }
             if (n > 0 && static_cast<size_t>(n) < sizeof(row) && pos + static_cast<size_t>(n) < sizeof(csv)) {
@@ -2148,8 +2346,8 @@ extern "C" cJSON *muse_eink_ha_list_json_opts(bool compact)
     cJSON_AddNumberToObject(out, "ok", (cfg && ha_reachable) ? 1 : 0);
     if (csv_truncated || ha_budget_exhausted) cJSON_AddNumberToObject(out, "tr", 1);
     if (compact) {
-        cJSON_AddItemToObject(out, "c", cols);
-        cJSON_AddItemToObject(out, "r", rows);
+        if (cols && !cJSON_AddItemToObject(out, "c", cols)) cJSON_Delete(cols);
+        if (rows && !cJSON_AddItemToObject(out, "r", rows)) cJSON_Delete(rows);
     } else {
         csv[pos] = '\0';
         cJSON_AddStringToObject(out, "csv", csv);
@@ -2177,10 +2375,10 @@ extern "C" cJSON *muse_eink_ha_control_json(const char *target, const char *op, 
         return nullptr;
     }
 
-    auto *tmp = static_cast<HaRuntime *>(heap_caps_calloc(1, sizeof(HaRuntime), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    auto *tmp = static_cast<HaRuntime *>(muse_eink_util::psram_calloc(1, sizeof(HaRuntime)));
     if (!tmp) tmp = static_cast<HaRuntime *>(calloc(1, sizeof(HaRuntime)));
     if (!tmp) { set_err("oom"); return nullptr; }
-    load_nvs_config(tmp);
+    load_nvs_config(tmp, false);
     if (s_open.load() && s_mtx && xSemaphoreTake(s_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
         if (s_rt) {
             for (int i = 0; i < kDevSlots; ++i) {
@@ -2200,7 +2398,7 @@ extern "C" cJSON *muse_eink_ha_control_json(const char *target, const char *op, 
     }
 
     int match = -1;
-    if (strlen(target) == 1 && target[0] >= '0' && target[0] <= '5') {
+    if (strlen(target) == 1 && target[0] >= '0' && target[0] < '0' + kDevSlots) {
         match = target[0] - '0';
     }
     for (int i = 0; i < kDevSlots && match < 0; ++i) {
@@ -2234,14 +2432,18 @@ extern "C" cJSON *muse_eink_ha_control_json(const char *target, const char *op, 
     const char *svc = (kind == HaKind::MediaPlayer) ? "media_play_pause"
                     : (kind == HaKind::Button) ? "press"
                     : (kind == HaKind::Script) ? "turn_on"
+                    : (kind == HaKind::InputSelect) ? "select_next"
                     : "toggle";
     if (op && op[0]) {
         if (strcmp(op, "on") == 0 || strcmp(op, "turn_on") == 0) svc = "turn_on";
         else if (strcmp(op, "off") == 0 || strcmp(op, "turn_off") == 0) svc = "turn_off";
         else if (strcmp(op, "press") == 0) svc = "press";
         else if (strcmp(op, "stop") == 0 && kind == HaKind::MediaPlayer) svc = "media_stop";
-        else if (strcmp(op, "toggle") == 0) svc = (kind == HaKind::MediaPlayer) ? "media_play_pause" : "toggle";
-        else if (strcmp(op, "set") == 0) {
+        else if (strcmp(op, "toggle") == 0) {
+            svc = (kind == HaKind::MediaPlayer) ? "media_play_pause"
+                : (kind == HaKind::InputSelect) ? "select_next"
+                : "toggle";
+        } else if (strcmp(op, "set") == 0) {
             if (kind == HaKind::Fan) svc = "set_percentage";
             else if (kind == HaKind::MediaPlayer) svc = "volume_set";
             else svc = "turn_on";
@@ -2278,10 +2480,15 @@ extern "C" cJSON *muse_eink_ha_control_json(const char *target, const char *op, 
 
     char path[128];
     snprintf(path, sizeof(path), "/api/services/%s/%s", domain, svc);
-    char *hbuf = static_cast<char *>(heap_caps_malloc(kHttpBufCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    char *hbuf = static_cast<char *>(muse_eink_util::psram_malloc(kHttpBufCap));
     if (!hbuf) hbuf = static_cast<char *>(malloc(kHttpBufCap));
     int http_st = 0;
     bool ok = (pl_str && hbuf) && ha_http_request(tmp->ha_url, tmp->ha_token, path, pl_str, hbuf, kHttpBufCap, &http_st);
+    if (!ok && pl_str && hbuf && (http_st == 400 || http_st == 500) &&
+        strcmp(domain, "media_player") == 0 && strcmp(svc, "media_stop") == 0) {
+        snprintf(path, sizeof(path), "/api/services/media_player/media_pause");
+        ok = ha_http_request(tmp->ha_url, tmp->ha_token, path, pl_str, hbuf, kHttpBufCap, &http_st);
+    }
     if (pl_str) cJSON_free(pl_str);
     if (hbuf) free(hbuf);
 
@@ -2301,11 +2508,15 @@ extern "C" cJSON *muse_eink_ha_control_json(const char *target, const char *op, 
     cJSON *res = nullptr;
     if (ok) {
         res = cJSON_CreateObject();
-        cJSON_AddBoolToObject(res, "ok", true);
-        cJSON_AddNumberToObject(res, "slot", match);
-        cJSON_AddStringToObject(res, "entity", slot.entity);
-        cJSON_AddStringToObject(res, "label", slot.label);
-        cJSON_AddStringToObject(res, "service", svc);
+        if (res) {
+            cJSON_AddBoolToObject(res, "ok", true);
+            cJSON_AddNumberToObject(res, "slot", match);
+            cJSON_AddStringToObject(res, "entity", slot.entity);
+            cJSON_AddStringToObject(res, "label", slot.label);
+            cJSON_AddStringToObject(res, "service", svc);
+        } else {
+            set_err("oom");
+        }
     } else {
         set_err("ha_http_error");
     }

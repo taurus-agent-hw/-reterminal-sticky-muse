@@ -183,8 +183,21 @@ static void sticky_present(bool force_clean)
         memcpy(s_presented_frame, frame, (size_t)row_bytes * rows);
         s_presented_valid = true;
     }
-    ESP_LOGD(TAG, "%s refresh %d ms", clean ? "full" : "fast", (int)((esp_timer_get_time() - t) / 1000));
-    if (clean) s_fast_count = 0;
+    const int refresh_ms = (int)((esp_timer_get_time() - t) / 1000);
+    ESP_LOGD(TAG, "%s refresh %d ms", clean ? "full" : "fast", refresh_ms);
+    if (clean) {
+        if (refresh_ms < 200) {
+            ESP_LOGW(TAG, "full refresh returned abnormally fast (%d ms); scheduling clean retry", refresh_ms);
+            s_presented_valid = false;
+            s_fast_count = CLEAN_EVERY;
+        } else {
+            s_fast_count = 0;
+        }
+    } else if (refresh_ms < 15) {
+        ESP_LOGW(TAG, "fast refresh returned abnormally fast (%d ms); invalidating frame & scheduling clean retry", refresh_ms);
+        s_presented_valid = false;
+        s_fast_count = CLEAN_EVERY;
+    }
 }
 
 static void sticky_invalidate()

@@ -135,7 +135,7 @@ static cJSON *start_show(const char *path, int duration_ms, const char *request_
     }
     ctx->generation = generation;
     if (request_id) {
-        strncpy(ctx->request_id, request_id, sizeof(ctx->request_id) - 1);
+        strlcpy(ctx->request_id, request_id, sizeof(ctx->request_id));
     }
     ctx->duration_ms = duration_ms;
     /* An earlier picture's showing ends here: this one's starts once drawn. */

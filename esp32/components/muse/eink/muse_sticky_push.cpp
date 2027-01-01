@@ -1,4 +1,6 @@
+#include "muse_eink_util.h"
 #include "muse_sticky_push.h"
+#include "muse_nvs_store.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -27,6 +29,7 @@
 #include "mbedtls/base64.h"
 #include "psa/crypto.h"
 extern "C" {
+#include "muse_settings.h"
 #include "muse_state.h"
 #include "sticky_env_rtc.h"
 }
@@ -36,6 +39,39 @@ extern "C" {
 #include "taurus/sticky_flash_assets.h"
 
 static const char *TAG = "sticky.push";
+
+static bool fflush_fsync_close(FILE *f)
+{
+    if (!f) return false;
+    bool ok = (fflush(f) == 0);
+    int fd = fileno(f);
+    if (ok && fd >= 0 && fsync(fd) != 0 && errno != EINVAL && errno != ENOSYS) {
+        ok = false;
+    }
+    if (fclose(f) != 0) ok = false;
+    return ok;
+}
+
+static bool atomic_replace_from_tmp(const char *tmp, const char *dst)
+{
+    if (!tmp || !dst || !tmp[0] || !dst[0]) return false;
+    char bak[256];
+    bool had_orig = false;
+    struct stat st{};
+    if (stat(dst, &st) == 0) {
+        if (snprintf(bak, sizeof(bak), "%s.bak", dst) >= (int)sizeof(bak)) return false;
+        unlink(bak);
+        if (rename(dst, bak) != 0) return false;
+        had_orig = true;
+    }
+    if (rename(tmp, dst) != 0) {
+        if (had_orig) rename(bak, dst);
+        unlink(tmp);
+        return false;
+    }
+    if (had_orig) unlink(bak);
+    return true;
+}
 
 static bool ensure_dir(const char *path)
 {
@@ -61,14 +97,20 @@ static constexpr gpio_num_t kBuzzerPin = GPIO_NUM_48;
 static constexpr ledc_mode_t kBuzzerMode = LEDC_LOW_SPEED_MODE;
 static constexpr ledc_timer_t kBuzzerTimer = LEDC_TIMER_1;
 static constexpr ledc_channel_t kBuzzerChan = LEDC_CHANNEL_1;
+static portMUX_TYPE s_bz_mux = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE s_bz_ledc_init_mux = portMUX_INITIALIZER_UNLOCKED;
+static SemaphoreHandle_t s_bz_ledc_mtx = nullptr;
 static bool s_buzzer_inited = false;
 static esp_timer_handle_t s_buzzer_timer = nullptr;
 static int s_bz_pattern[16] = {};
 static int s_bz_count = 0;
 static int s_bz_idx = 0;
 static uint32_t s_bz_duty = 512; /* 50% duty @ 10-bit */
+static uint32_t s_bz_gen = 0;
+static bool s_bz_active = false;
+static int64_t s_bz_next_due_us = 0;
 
-static void buzzer_set_duty(uint32_t duty)
+static void buzzer_set_duty_locked(uint32_t duty)
 {
     ledc_set_duty(kBuzzerMode, kBuzzerChan, duty);
     ledc_update_duty(kBuzzerMode, kBuzzerChan);
@@ -76,23 +118,95 @@ static void buzzer_set_duty(uint32_t duty)
 
 static void buzzer_timer_cb(void *)
 {
-    s_bz_idx++;
-    if (s_bz_idx >= s_bz_count) {
-        buzzer_set_duty(0);
-        s_bz_count = 0;
-        s_bz_idx = 0;
+    bool done = false;
+    int ms = 0;
+    uint32_t duty = 0;
+    uint32_t cb_gen = 0;
+    int64_t now = esp_timer_get_time();
+    int64_t resched_us = 0;
+    portENTER_CRITICAL(&s_bz_mux);
+    if (!s_bz_active) {
+        portEXIT_CRITICAL(&s_bz_mux);
         return;
     }
-    int ms = s_bz_pattern[s_bz_idx];
-    if (ms < 10) ms = 10;
-    if (ms > 2000) ms = 2000;
-    bool tone_on = ((s_bz_idx % 2) == 0);
-    buzzer_set_duty(tone_on ? s_bz_duty : 0);
-    esp_timer_start_once(s_buzzer_timer, (uint64_t)ms * 1000ULL);
+    if (s_bz_next_due_us > 0 && now + 2000 < s_bz_next_due_us) {
+        resched_us = s_bz_next_due_us - now;
+        cb_gen = s_bz_gen;
+        portEXIT_CRITICAL(&s_bz_mux);
+        SemaphoreHandle_t lmtx = muse_eink_util::ensure_mutex(s_bz_ledc_mtx, s_bz_ledc_init_mux);
+        if (lmtx && xSemaphoreTake(lmtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+            portENTER_CRITICAL(&s_bz_mux);
+            bool same_gen = (s_bz_gen == cb_gen && s_bz_active);
+            portEXIT_CRITICAL(&s_bz_mux);
+            if (same_gen) {
+                if (s_buzzer_timer) {
+                    esp_timer_stop(s_buzzer_timer);
+                    if (esp_timer_start_once(s_buzzer_timer, (uint64_t)resched_us) != ESP_OK) {
+                        buzzer_set_duty_locked(0);
+                        portENTER_CRITICAL(&s_bz_mux);
+                        if (s_bz_gen == cb_gen) { s_bz_active = false; s_bz_next_due_us = 0; }
+                        portEXIT_CRITICAL(&s_bz_mux);
+                    }
+                } else {
+                    buzzer_set_duty_locked(0);
+                    portENTER_CRITICAL(&s_bz_mux);
+                    if (s_bz_gen == cb_gen) { s_bz_active = false; s_bz_next_due_us = 0; }
+                    portEXIT_CRITICAL(&s_bz_mux);
+                }
+            }
+            xSemaphoreGive(lmtx);
+        }
+        return;
+    }
+    cb_gen = s_bz_gen;
+    s_bz_idx++;
+    if (s_bz_idx >= s_bz_count || s_bz_idx >= 16) {
+        s_bz_count = 0;
+        s_bz_idx = 0;
+        s_bz_active = false;
+        s_bz_next_due_us = 0;
+        done = true;
+    } else {
+        ms = s_bz_pattern[s_bz_idx];
+        if (ms < 10) ms = 10;
+        if (ms > 2000) ms = 2000;
+        bool tone_on = ((s_bz_idx % 2) == 0);
+        duty = tone_on ? s_bz_duty : 0;
+        s_bz_next_due_us = now + (int64_t)ms * 1000LL;
+    }
+    portEXIT_CRITICAL(&s_bz_mux);
+    SemaphoreHandle_t lmtx = muse_eink_util::ensure_mutex(s_bz_ledc_mtx, s_bz_ledc_init_mux);
+    if (!lmtx || xSemaphoreTake(lmtx, pdMS_TO_TICKS(100)) != pdTRUE) return;
+    portENTER_CRITICAL(&s_bz_mux);
+    bool same_gen = (s_bz_gen == cb_gen);
+    bool still_inited = s_buzzer_inited;
+    portEXIT_CRITICAL(&s_bz_mux);
+    if (same_gen && still_inited) {
+        if (done) {
+            buzzer_set_duty_locked(0);
+        } else {
+            if (!s_buzzer_timer) {
+                buzzer_set_duty_locked(0);
+                portENTER_CRITICAL(&s_bz_mux);
+                if (s_bz_gen == cb_gen) { s_bz_active = false; s_bz_next_due_us = 0; }
+                portEXIT_CRITICAL(&s_bz_mux);
+            } else {
+                buzzer_set_duty_locked(duty);
+                esp_timer_stop(s_buzzer_timer);
+                if (esp_timer_start_once(s_buzzer_timer, (uint64_t)ms * 1000ULL) != ESP_OK) {
+                    buzzer_set_duty_locked(0);
+                    portENTER_CRITICAL(&s_bz_mux);
+                    if (s_bz_gen == cb_gen) { s_bz_active = false; s_bz_next_due_us = 0; }
+                    portEXIT_CRITICAL(&s_bz_mux);
+                }
+            }
+        }
+    }
+    xSemaphoreGive(lmtx);
 }
 #endif
 
-extern "C" void sticky_buzzer_rebind_pin(void)
+static bool buzzer_rebind_pin_locked(void)
 {
 #ifdef ESP_PLATFORM
     gpio_hold_dis(kBuzzerPin);
@@ -102,7 +216,7 @@ extern "C" void sticky_buzzer_rebind_pin(void)
     tcfg.timer_num = kBuzzerTimer;
     tcfg.freq_hz = 2700;
     tcfg.clk_cfg = LEDC_USE_XTAL_CLK; /* DFS-immune 40 MHz crystal clock */
-    if (ledc_timer_config(&tcfg) != ESP_OK) return;
+    if (ledc_timer_config(&tcfg) != ESP_OK) return false;
 
     ledc_channel_config_t ccfg = {};
     ccfg.gpio_num = kBuzzerPin;
@@ -111,17 +225,39 @@ extern "C" void sticky_buzzer_rebind_pin(void)
     ccfg.timer_sel = kBuzzerTimer;
     ccfg.duty = 0;
     ccfg.hpoint = 0;
-    if (ledc_channel_config(&ccfg) != ESP_OK) return;
+    if (ledc_channel_config(&ccfg) != ESP_OK) return false;
     s_buzzer_inited = true;
+    return true;
+#else
+    return false;
+#endif
+}
+
+extern "C" void sticky_buzzer_rebind_pin(void)
+{
+#ifdef ESP_PLATFORM
+    SemaphoreHandle_t lmtx = muse_eink_util::ensure_mutex(s_bz_ledc_mtx, s_bz_ledc_init_mux);
+    if (!lmtx || xSemaphoreTake(lmtx, pdMS_TO_TICKS(100)) != pdTRUE) return;
+    buzzer_rebind_pin_locked();
+    xSemaphoreGive(lmtx);
 #endif
 }
 
 extern "C" void sticky_buzzer_init(void)
 {
 #ifdef ESP_PLATFORM
-    if (s_buzzer_inited) return;
-    sticky_buzzer_rebind_pin();
-    if (!s_buzzer_inited) return;
+    SemaphoreHandle_t lmtx = muse_eink_util::ensure_mutex(s_bz_ledc_mtx, s_bz_ledc_init_mux);
+    if (!lmtx || xSemaphoreTake(lmtx, pdMS_TO_TICKS(100)) != pdTRUE) return;
+    if (s_buzzer_inited && s_buzzer_timer) {
+        xSemaphoreGive(lmtx);
+        return;
+    }
+    if (!s_buzzer_inited) {
+        if (!buzzer_rebind_pin_locked()) {
+            xSemaphoreGive(lmtx);
+            return;
+        }
+    }
     if (!s_buzzer_timer) {
         esp_timer_create_args_t ta = {};
         ta.callback = buzzer_timer_cb;
@@ -129,9 +265,11 @@ extern "C" void sticky_buzzer_init(void)
         if (esp_timer_create(&ta, &s_buzzer_timer) != ESP_OK) {
             s_buzzer_timer = nullptr;
             s_buzzer_inited = false;
+            xSemaphoreGive(lmtx);
             return;
         }
     }
+    xSemaphoreGive(lmtx);
     ESP_LOGI(TAG, "Buzzer LEDC ready on GPIO %d @ 2700Hz", (int)kBuzzerPin);
 #endif
 }
@@ -140,9 +278,23 @@ extern "C" void sticky_buzzer_stop(void)
 {
 #ifdef ESP_PLATFORM
     if (s_buzzer_timer) esp_timer_stop(s_buzzer_timer);
+    uint32_t stop_gen = 0;
+    portENTER_CRITICAL(&s_bz_mux);
     s_bz_count = 0;
     s_bz_idx = 0;
-    if (s_buzzer_inited) buzzer_set_duty(0);
+    s_bz_active = false;
+    s_bz_next_due_us = 0;
+    stop_gen = ++s_bz_gen;
+    portEXIT_CRITICAL(&s_bz_mux);
+    SemaphoreHandle_t lmtx = muse_eink_util::ensure_mutex(s_bz_ledc_mtx, s_bz_ledc_init_mux);
+    if (lmtx && xSemaphoreTake(lmtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+        portENTER_CRITICAL(&s_bz_mux);
+        bool same_gen = (s_bz_gen == stop_gen);
+        bool inited = s_buzzer_inited;
+        portEXIT_CRITICAL(&s_bz_mux);
+        if (same_gen && inited) buzzer_set_duty_locked(0);
+        xSemaphoreGive(lmtx);
+    }
 #endif
 }
 
@@ -156,11 +308,15 @@ extern "C" bool sticky_buzzer_play_pattern(const int *ms_arr, int count, int vol
     if (volume_pct <= 0) volume_pct = 100;
     if (volume_pct > 100) volume_pct = 100;
 
-    if (!s_buzzer_inited) sticky_buzzer_init();
-    else sticky_buzzer_rebind_pin();
+    if (!s_buzzer_inited || !s_buzzer_timer) sticky_buzzer_init();
     if (!s_buzzer_inited || !s_buzzer_timer) return false;
 
-    esp_timer_stop(s_buzzer_timer);
+    uint32_t duty = (uint32_t)((512 * volume_pct) / 100);
+    if (duty < 32) duty = 32;
+    int first_ms = 10;
+    int64_t now = esp_timer_get_time();
+    uint32_t my_gen = 0;
+    portENTER_CRITICAL(&s_bz_mux);
     for (int i = 0; i < count; i++) {
         int v = ms_arr[i];
         if (v < 10) v = 10;
@@ -169,11 +325,27 @@ extern "C" bool sticky_buzzer_play_pattern(const int *ms_arr, int count, int vol
     }
     s_bz_count = count;
     s_bz_idx = 0;
-    s_bz_duty = (uint32_t)((512 * volume_pct) / 100);
-    if (s_bz_duty < 32) s_bz_duty = 32;
-    buzzer_set_duty(s_bz_duty);
-    esp_timer_start_once(s_buzzer_timer, (uint64_t)s_bz_pattern[0] * 1000ULL);
-    return true;
+    s_bz_duty = duty;
+    first_ms = s_bz_pattern[0];
+    s_bz_active = true;
+    s_bz_next_due_us = now + (int64_t)first_ms * 1000LL;
+    my_gen = ++s_bz_gen;
+    portEXIT_CRITICAL(&s_bz_mux);
+
+    SemaphoreHandle_t lmtx = muse_eink_util::ensure_mutex(s_bz_ledc_mtx, s_bz_ledc_init_mux);
+    if (!lmtx || xSemaphoreTake(lmtx, pdMS_TO_TICKS(100)) != pdTRUE) return false;
+    portENTER_CRITICAL(&s_bz_mux);
+    bool same_gen = (s_bz_gen == my_gen);
+    bool inited = s_buzzer_inited;
+    portEXIT_CRITICAL(&s_bz_mux);
+    if (same_gen && inited && s_buzzer_timer) {
+        esp_timer_stop(s_buzzer_timer);
+        ledc_set_freq(kBuzzerMode, kBuzzerTimer, 2700);
+        buzzer_set_duty_locked(duty);
+        esp_timer_start_once(s_buzzer_timer, (uint64_t)first_ms * 1000ULL);
+    }
+    xSemaphoreGive(lmtx);
+    return same_gen;
 #else
     (void)ms_arr; (void)count; (void)volume_pct; (void)force_unmute;
     return false;
@@ -191,20 +363,36 @@ extern "C" bool sticky_buzzer_tone(int freq_hz, uint32_t duration_ms, int volume
     if (duration_ms < 10) duration_ms = 10;
     if (duration_ms > 2000) duration_ms = 2000;
     if (volume_pct > 100) volume_pct = 100;
-    if (!s_buzzer_inited) sticky_buzzer_init();
-    else sticky_buzzer_rebind_pin();
+    if (!s_buzzer_inited || !s_buzzer_timer) sticky_buzzer_init();
     if (!s_buzzer_inited || !s_buzzer_timer) return false;
-    ledc_set_freq(kBuzzerMode, kBuzzerTimer, (uint32_t)freq_hz);
-    int pat[1] = {(int)duration_ms};
-    esp_timer_stop(s_buzzer_timer);
-    s_bz_pattern[0] = pat[0];
+    uint32_t duty = (uint32_t)((512 * volume_pct) / 100);
+    if (duty < 32) duty = 32;
+    int64_t now = esp_timer_get_time();
+    uint32_t my_gen = 0;
+    portENTER_CRITICAL(&s_bz_mux);
+    s_bz_pattern[0] = (int)duration_ms;
     s_bz_count = 1;
     s_bz_idx = 0;
-    s_bz_duty = (uint32_t)((512 * volume_pct) / 100);
-    if (s_bz_duty < 32) s_bz_duty = 32;
-    buzzer_set_duty(s_bz_duty);
-    esp_timer_start_once(s_buzzer_timer, (uint64_t)pat[0] * 1000ULL);
-    return true;
+    s_bz_duty = duty;
+    s_bz_active = true;
+    s_bz_next_due_us = now + (int64_t)duration_ms * 1000LL;
+    my_gen = ++s_bz_gen;
+    portEXIT_CRITICAL(&s_bz_mux);
+
+    SemaphoreHandle_t lmtx = muse_eink_util::ensure_mutex(s_bz_ledc_mtx, s_bz_ledc_init_mux);
+    if (!lmtx || xSemaphoreTake(lmtx, pdMS_TO_TICKS(100)) != pdTRUE) return false;
+    portENTER_CRITICAL(&s_bz_mux);
+    bool same_gen = (s_bz_gen == my_gen);
+    bool inited = s_buzzer_inited;
+    portEXIT_CRITICAL(&s_bz_mux);
+    if (same_gen && inited && s_buzzer_timer) {
+        esp_timer_stop(s_buzzer_timer);
+        ledc_set_freq(kBuzzerMode, kBuzzerTimer, (uint32_t)freq_hz);
+        buzzer_set_duty_locked(duty);
+        esp_timer_start_once(s_buzzer_timer, (uint64_t)duration_ms * 1000ULL);
+    }
+    xSemaphoreGive(lmtx);
+    return same_gen;
 #else
     (void)freq_hz; (void)duration_ms; (void)volume_pct; (void)force_unmute;
     return false;
@@ -219,6 +407,7 @@ extern "C" void sticky_buzzer_beep_async(uint32_t ms)
 }
 
 /* ---- 2. NVS Config (DND / Buzzer Mute / Save Push Images) ---- */
+static portMUX_TYPE s_cfg_mux = portMUX_INITIALIZER_UNLOCKED;
 static bool s_cfg_loaded = false;
 static sticky_dnd_cfg_t s_dnd = {false, 23, 7, true};
 static bool s_buzzer_muted = false;
@@ -226,93 +415,140 @@ static bool s_save_push_images = true;
 
 static void cfg_save_nvs(void)
 {
+    sticky_dnd_cfg_t dnd_snap{};
+    bool bz_snap = false;
+    bool save_snap = true;
+    portENTER_CRITICAL(&s_cfg_mux);
+    dnd_snap = s_dnd;
+    bz_snap = s_buzzer_muted;
+    save_snap = s_save_push_images;
+    portEXIT_CRITICAL(&s_cfg_mux);
 #ifdef ESP_PLATFORM
-    nvs_handle_t h = 0;
-    if (nvs_open("sticky_push", NVS_READWRITE, &h) == ESP_OK) {
-        nvs_set_u8(h, "dnd_en", s_dnd.enabled ? 1 : 0);
-        nvs_set_u8(h, "dnd_s", s_dnd.start_hour);
-        nvs_set_u8(h, "dnd_e", s_dnd.end_hour);
-        nvs_set_u8(h, "dnd_ub", s_dnd.urgent_bypass ? 1 : 0);
-        nvs_set_u8(h, "bz_mute", s_buzzer_muted ? 1 : 0);
-        nvs_set_u8(h, "save_img", s_save_push_images ? 1 : 0);
-        nvs_commit(h);
-        nvs_close(h);
+    if (muse_eink_util::ScopedNvsHandle h("sticky_push", NVS_READWRITE); h) {
+        bool dirty = false;
+        dirty |= muse_nvs_set_u8_if_changed(h, "dnd_en", dnd_snap.enabled ? 1 : 0);
+        dirty |= muse_nvs_set_u8_if_changed(h, "dnd_s", dnd_snap.start_hour);
+        dirty |= muse_nvs_set_u8_if_changed(h, "dnd_e", dnd_snap.end_hour);
+        dirty |= muse_nvs_set_u8_if_changed(h, "dnd_ub", dnd_snap.urgent_bypass ? 1 : 0);
+        dirty |= muse_nvs_set_u8_if_changed(h, "bz_mute", bz_snap ? 1 : 0);
+        dirty |= muse_nvs_set_u8_if_changed(h, "save_img", save_snap ? 1 : 0);
+        if (dirty) nvs_commit(h);
     }
 #endif
 }
 
 extern "C" void sticky_push_cfg_init(void)
 {
-    if (s_cfg_loaded) return;
-    s_cfg_loaded = true;
+    bool loaded = false;
+    portENTER_CRITICAL(&s_cfg_mux);
+    loaded = s_cfg_loaded;
+    portEXIT_CRITICAL(&s_cfg_mux);
+    if (loaded) return;
 #ifdef ESP_PLATFORM
     nvs_handle_t h = 0;
-    if (nvs_open("sticky_push", NVS_READONLY, &h) == ESP_OK) {
+    esp_err_t err = nvs_open("sticky_push", NVS_READONLY, &h);
+    if (err == ESP_ERR_NVS_NOT_INITIALIZED) return;
+    sticky_dnd_cfg_t dnd = {false, 23, 7, true};
+    bool bz = false;
+    bool save_img = true;
+    if (err == ESP_OK) {
         uint8_t v = 0;
-        if (nvs_get_u8(h, "dnd_en", &v) == ESP_OK) s_dnd.enabled = (v != 0);
-        if (nvs_get_u8(h, "dnd_s", &v) == ESP_OK && v < 24) s_dnd.start_hour = v;
-        if (nvs_get_u8(h, "dnd_e", &v) == ESP_OK && v < 24) s_dnd.end_hour = v;
-        if (nvs_get_u8(h, "dnd_ub", &v) == ESP_OK) s_dnd.urgent_bypass = (v != 0);
-        if (nvs_get_u8(h, "bz_mute", &v) == ESP_OK) s_buzzer_muted = (v != 0);
-        if (nvs_get_u8(h, "save_img", &v) == ESP_OK) s_save_push_images = (v != 0);
+        if (nvs_get_u8(h, "dnd_en", &v) == ESP_OK) dnd.enabled = (v != 0);
+        if (nvs_get_u8(h, "dnd_s", &v) == ESP_OK && v < 24) dnd.start_hour = v;
+        if (nvs_get_u8(h, "dnd_e", &v) == ESP_OK && v < 24) dnd.end_hour = v;
+        if (nvs_get_u8(h, "dnd_ub", &v) == ESP_OK) dnd.urgent_bypass = (v != 0);
+        if (nvs_get_u8(h, "bz_mute", &v) == ESP_OK) bz = (v != 0);
+        if (nvs_get_u8(h, "save_img", &v) == ESP_OK) save_img = (v != 0);
         nvs_close(h);
     }
+    portENTER_CRITICAL(&s_cfg_mux);
+    if (!s_cfg_loaded) {
+        s_dnd = dnd;
+        s_buzzer_muted = bz;
+        s_save_push_images = save_img;
+        s_cfg_loaded = true;
+    }
+    portEXIT_CRITICAL(&s_cfg_mux);
+#else
+    portENTER_CRITICAL(&s_cfg_mux);
+    s_cfg_loaded = true;
+    portEXIT_CRITICAL(&s_cfg_mux);
 #endif
 }
 
 extern "C" void sticky_dnd_get(sticky_dnd_cfg_t *out)
 {
     sticky_push_cfg_init();
-    if (out) *out = s_dnd;
+    if (!out) return;
+    portENTER_CRITICAL(&s_cfg_mux);
+    *out = s_dnd;
+    portEXIT_CRITICAL(&s_cfg_mux);
 }
 
 extern "C" void sticky_dnd_set(const sticky_dnd_cfg_t *cfg)
 {
     if (!cfg) return;
     sticky_push_cfg_init();
-    s_dnd = *cfg;
-    if (s_dnd.start_hour >= 24) s_dnd.start_hour = 23;
-    if (s_dnd.end_hour >= 24) s_dnd.end_hour = 7;
+    sticky_dnd_cfg_t next = *cfg;
+    if (next.start_hour >= 24) next.start_hour = 23;
+    if (next.end_hour >= 24) next.end_hour = 7;
+    portENTER_CRITICAL(&s_cfg_mux);
+    s_dnd = next;
+    portEXIT_CRITICAL(&s_cfg_mux);
     cfg_save_nvs();
 }
 
 extern "C" bool sticky_dnd_is_active(void)
 {
     sticky_push_cfg_init();
-    if (!s_dnd.enabled) return false;
+    sticky_dnd_cfg_t dnd{};
+    portENTER_CRITICAL(&s_cfg_mux);
+    dnd = s_dnd;
+    portEXIT_CRITICAL(&s_cfg_mux);
+    if (!dnd.enabled) return false;
     struct tm ltm = {};
     if (!muse_clock_local(&ltm)) return false;
     int hr = ltm.tm_hour;
-    if (s_dnd.start_hour == s_dnd.end_hour) return true;
-    if (s_dnd.start_hour < s_dnd.end_hour) {
-        return hr >= s_dnd.start_hour && hr < s_dnd.end_hour;
+    if (dnd.start_hour == dnd.end_hour) return true;
+    if (dnd.start_hour < dnd.end_hour) {
+        return hr >= dnd.start_hour && hr < dnd.end_hour;
     }
-    return hr >= s_dnd.start_hour || hr < s_dnd.end_hour;
+    return hr >= dnd.start_hour || hr < dnd.end_hour;
 }
 
 extern "C" bool sticky_settings_buzzer_muted(void)
 {
     sticky_push_cfg_init();
-    return s_buzzer_muted;
+    portENTER_CRITICAL(&s_cfg_mux);
+    bool v = s_buzzer_muted;
+    portEXIT_CRITICAL(&s_cfg_mux);
+    return v;
 }
 
 extern "C" void sticky_settings_set_buzzer_muted(bool muted)
 {
     sticky_push_cfg_init();
+    portENTER_CRITICAL(&s_cfg_mux);
     s_buzzer_muted = muted;
+    portEXIT_CRITICAL(&s_cfg_mux);
     cfg_save_nvs();
 }
 
 extern "C" bool sticky_settings_save_push_images(void)
 {
     sticky_push_cfg_init();
-    return s_save_push_images;
+    portENTER_CRITICAL(&s_cfg_mux);
+    bool v = s_save_push_images;
+    portEXIT_CRITICAL(&s_cfg_mux);
+    return v;
 }
 
 extern "C" void sticky_settings_set_save_push_images(bool save)
 {
     sticky_push_cfg_init();
+    portENTER_CRITICAL(&s_cfg_mux);
     s_save_push_images = save;
+    portEXIT_CRITICAL(&s_cfg_mux);
     cfg_save_nvs();
 }
 
@@ -389,7 +625,7 @@ static constexpr uint32_t kG4Magic = 0x34475453u; /* "STG4" */
 static constexpr const char *kPushImgDir = "/storage/push_img";
 static constexpr const char *kSdImgDir = "/sdcard/muse/images";
 static constexpr const char *kWallpaperPath = "/storage/sleep_art/sleep_art.g4";
-static constexpr int kMaxFlashPushImages = 10;
+static constexpr int kMaxFlashPushImages = 4;
 
 struct G4Header {
     uint32_t magic;
@@ -435,18 +671,12 @@ static bool write_g4_atomic(const char *path, const uint8_t *bits, int w, int h,
 
     bool ok = (fwrite(&hdr, 1, sizeof(hdr), f) == sizeof(hdr)) &&
               (fwrite(bits, 1, data_len, f) == data_len);
-    fflush(f);
-    fclose(f);
+    if (!fflush_fsync_close(f)) ok = false;
     if (!ok) {
         unlink(tmp);
         return false;
     }
-    unlink(path);
-    if (rename(tmp, path) != 0) {
-        unlink(tmp);
-        return false;
-    }
-    return true;
+    return atomic_replace_from_tmp(tmp, path);
 }
 
 static void prune_flash_push_images(void)
@@ -492,7 +722,11 @@ extern "C" bool sticky_push_save_image_bits(const uint8_t *bits, int w, int h, i
 
     static uint32_t s_seq = 0;
     int64_t now_ts = ts > 0 ? ts : (int64_t)time(NULL);
-    if (now_ts < 1700000000LL) now_ts = (int64_t)(++s_seq);
+    if (now_ts < 1700000000LL) {
+        /* Mix monotonic microsecond uptime so pre-NTP reboots never collide on p_0000000001_xx.g4 */
+        uint32_t boot_salt = (uint32_t)(esp_timer_get_time() & 0x0FFFFFFFULL);
+        now_ts = (int64_t)boot_salt + (int64_t)(++s_seq);
+    }
     char path[96];
     snprintf(path, sizeof(path), "%s/p_%010llu_%02u.g4", kPushImgDir,
              (unsigned long long)now_ts, (unsigned)(++s_seq % 100u));
@@ -529,7 +763,7 @@ extern "C" bool sticky_push_load_image_bits(const char *path, uint8_t **out_bits
     size_t plane = (size_t)((hdr.width + 7) / 8) * (size_t)hdr.height;
     size_t data_len = 2u * plane;
 #ifdef ESP_PLATFORM
-    uint8_t *buf = (uint8_t *)heap_caps_malloc(data_len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint8_t *buf = (uint8_t *)muse_eink_util::psram_malloc(data_len);
 #else
     uint8_t *buf = (uint8_t *)malloc(data_len);
 #endif
@@ -608,7 +842,22 @@ extern "C" int sticky_push_list_images(char out_paths[][96], int64_t out_ts[], i
 
 extern "C" bool sticky_push_delete_image(const char *path)
 {
-    if (!path || strncmp(path, kPushImgDir, strlen(kPushImgDir)) != 0) return false;
+    static constexpr const char *kPrefix = "/storage/push_img/";
+    static constexpr size_t kPrefixLen = 18;
+    if (!path || strncmp(path, kPrefix, kPrefixLen) != 0) return false;
+    const char *base = path + kPrefixLen;
+    if (!base[0] || base[0] == '.' || strchr(base, '/') != nullptr ||
+        strchr(base, '\\') != nullptr || strstr(base, "..") != nullptr) {
+        return false;
+    }
+    const size_t blen = strlen(base);
+    if (blen < 4u || blen > 63u || strcmp(base + blen - 3u, ".g4") != 0) {
+        return false;
+    }
+    for (size_t i = 0; i < blen; ++i) {
+        const unsigned char c = static_cast<unsigned char>(base[i]);
+        if (c < 0x20u || c == 0x7Fu) return false;
+    }
 #ifdef ESP_PLATFORM
     sticky_flash_assets::ensureMounted();
     return (unlink(path) == 0);
@@ -648,22 +897,30 @@ extern "C" int sticky_push_clear_images(bool include_wallpaper)
 }
 
 /* ---- 5. Conditional Cold Sync: Flash /storage -> SD /sdcard/muse ---- */
-static bool copy_file_atomic_psram(const char *src_path, const char *dst_path)
+static bool copy_file_atomic_psram(const char *src_path, const char *dst_path, bool force_overwrite = false)
 {
-    struct stat st_dst{};
-    if (stat(dst_path, &st_dst) == 0 && st_dst.st_size > 0) return false; /* already synced */
+    struct stat st_src{}, st_dst{};
+    if (stat(src_path, &st_src) != 0) return false;
+    if (!force_overwrite && stat(dst_path, &st_dst) == 0 && st_dst.st_size == st_src.st_size &&
+        st_src.st_mtime > 0 && st_dst.st_mtime >= st_src.st_mtime) {
+        return false; /* up to date */
+    }
 
     FILE *sf = fopen(src_path, "rb");
     if (!sf) return false;
     char tmp[160];
-    snprintf(tmp, sizeof(tmp), "%s.tmp", dst_path);
+    int tn = snprintf(tmp, sizeof(tmp), "%s.tmp", dst_path);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp)) {
+        fclose(sf);
+        return false;
+    }
     FILE *df = fopen(tmp, "wb");
     if (!df) {
         fclose(sf);
         return false;
     }
 #ifdef ESP_PLATFORM
-    uint8_t *buf = (uint8_t *)heap_caps_malloc(4096, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint8_t *buf = (uint8_t *)muse_eink_util::psram_malloc(4096);
 #else
     uint8_t *buf = (uint8_t *)malloc(4096);
 #endif
@@ -688,18 +945,12 @@ static bool copy_file_atomic_psram(const char *src_path, const char *dst_path)
     free(buf);
 #endif
     fclose(sf);
-    if (fflush(df) != 0) ok = false;
-    if (fclose(df) != 0) ok = false;
+    if (!fflush_fsync_close(df)) ok = false;
     if (!ok) {
         unlink(tmp);
         return false;
     }
-    unlink(dst_path);
-    if (rename(tmp, dst_path) != 0) {
-        unlink(tmp);
-        return false;
-    }
-    return true;
+    return atomic_replace_from_tmp(tmp, dst_path);
 }
 
 extern "C" int sticky_push_sync_to_sd(bool force)
@@ -732,14 +983,30 @@ extern "C" int sticky_push_sync_to_sd(bool force)
             char sp[96], dp[128];
             snprintf(sp, sizeof(sp), "%s/%.60s", kPushImgDir, ent->d_name);
             snprintf(dp, sizeof(dp), "%s/%.60s", kSdImgDir, ent->d_name);
-            if (copy_file_atomic_psram(sp, dp)) ++copied;
+            if (copy_file_atomic_psram(sp, dp, false)) ++copied;
         }
         closedir(d);
     }
     if (sticky_push_has_wallpaper()) {
-        /* Keep latest wallpaper mirrored on SD */
-        unlink("/sdcard/muse/wallpapers/sleep_art.g4");
-        if (copy_file_atomic_psram(kWallpaperPath, "/sdcard/muse/wallpapers/sleep_art.g4")) ++copied;
+        const char *sd_wp = "/sdcard/muse/wallpapers/sleep_art.g4";
+        bool wp_changed = true;
+        struct stat st_f{}, st_s{};
+        if (stat(kWallpaperPath, &st_f) == 0 && stat(sd_wp, &st_s) == 0 && st_f.st_size == st_s.st_size &&
+            st_f.st_size >= (off_t)sizeof(G4Header)) {
+            G4Header hf{}, hs{};
+            FILE *ff = fopen(kWallpaperPath, "rb");
+            FILE *fs = fopen(sd_wp, "rb");
+            if (ff && fs &&
+                fread(&hf, 1, sizeof(hf), ff) == sizeof(hf) &&
+                fread(&hs, 1, sizeof(hs), fs) == sizeof(hs) &&
+                hf.magic == hs.magic && hf.width == hs.width && hf.height == hs.height &&
+                hf.ts == hs.ts && hf.crc32 == hs.crc32) {
+                wp_changed = false;
+            }
+            if (ff) fclose(ff);
+            if (fs) fclose(fs);
+        }
+        if (wp_changed && copy_file_atomic_psram(kWallpaperPath, sd_wp, true)) ++copied;
     }
     if (copied > 0) ESP_LOGI(TAG, "Cold-synced %d files from Flash /storage to /sdcard/muse", copied);
     return copied;
@@ -753,7 +1020,7 @@ extern "C" void sticky_storage_get_info(sticky_storage_info_t *out)
 #ifdef ESP_PLATFORM
     if (sticky_flash_assets::ensureMounted()) {
         size_t total = 0, used = 0;
-        if (esp_littlefs_info("storage", &total, &used) == ESP_OK) {
+        if (esp_littlefs_info(sticky_flash_assets::kLfsPartLabel, &total, &used) == ESP_OK) {
             out->littlefs_mounted = true;
             out->littlefs_total_bytes = total;
             out->littlefs_free_bytes = (total >= used) ? (total - used) : 0;
@@ -781,62 +1048,276 @@ static int s_ext_kb_cand = 5;
 static bool s_ext_kb_fuzzy = true;
 static bool s_ext_kb_learn = true;
 static bool s_ext_lan_discover = false;
+static portMUX_TYPE s_ext_init_mux = portMUX_INITIALIZER_UNLOCKED;
+static SemaphoreHandle_t s_ext_mtx = nullptr;
 static bool s_ext_loaded = false;
 
-static void ext_cfg_ensure(void)
+static void ext_cfg_ensure_locked(void)
 {
-    sticky_push_cfg_init();
     if (s_ext_loaded) return;
-    s_ext_loaded = true;
 #ifdef ESP_PLATFORM
     nvs_handle_t h = 0;
-    if (nvs_open("sticky_push", NVS_READONLY, &h) == ESP_OK) {
+    esp_err_t err = nvs_open("sticky_push", NVS_READONLY, &h);
+    if (err == ESP_ERR_NVS_NOT_INITIALIZED) return;
+    int sleep_to = s_ext_sleep_timeout_s;
+    int wk_min = s_ext_wakeup_min;
+    int sen_iv = s_ext_sensors_iv_s;
+    float al_tmp = s_ext_alert_temp;
+    float al_hum = s_ext_alert_hum;
+    int kb_cnd = s_ext_kb_cand;
+    bool kb_fuz = s_ext_kb_fuzzy;
+    bool kb_lrn = s_ext_kb_learn;
+    bool lan_dsc = s_ext_lan_discover;
+    if (err == ESP_OK) {
         int32_t iv = 0;
         uint8_t bv = 0;
-        if (nvs_get_i32(h, "slp_to", &iv) == ESP_OK && iv >= 30) s_ext_sleep_timeout_s = iv;
-        if (nvs_get_i32(h, "wk_min", &iv) == ESP_OK && iv >= 0) s_ext_wakeup_min = iv;
-        if (nvs_get_i32(h, "sen_iv", &iv) == ESP_OK && iv >= 10) s_ext_sensors_iv_s = iv;
-        if (nvs_get_i32(h, "al_tmp", &iv) == ESP_OK) s_ext_alert_temp = iv / 10.0f;
-        if (nvs_get_i32(h, "al_hum", &iv) == ESP_OK) s_ext_alert_hum = iv / 10.0f;
-        if (nvs_get_i32(h, "kb_cnd", &iv) == ESP_OK && iv >= 3 && iv <= 9) s_ext_kb_cand = iv;
-        if (nvs_get_u8(h, "kb_fuz", &bv) == ESP_OK) s_ext_kb_fuzzy = (bv != 0);
-        if (nvs_get_u8(h, "kb_lrn", &bv) == ESP_OK) s_ext_kb_learn = (bv != 0);
-        if (nvs_get_u8(h, "lan_dsc", &bv) == ESP_OK) s_ext_lan_discover = (bv != 0);
+        if (nvs_get_i32(h, "slp_to", &iv) == ESP_OK && iv >= 30) sleep_to = iv;
+        if (nvs_get_i32(h, "wk_min", &iv) == ESP_OK && iv >= 0) wk_min = iv;
+        if (nvs_get_i32(h, "sen_iv", &iv) == ESP_OK && iv >= 10) sen_iv = iv;
+        if (nvs_get_i32(h, "al_tmp", &iv) == ESP_OK) al_tmp = iv / 10.0f;
+        if (nvs_get_i32(h, "al_hum", &iv) == ESP_OK) al_hum = iv / 10.0f;
+        if (nvs_get_i32(h, "kb_cnd", &iv) == ESP_OK && iv >= 3 && iv <= 9) kb_cnd = iv;
+        if (nvs_get_u8(h, "kb_fuz", &bv) == ESP_OK) kb_fuz = (bv != 0);
+        if (nvs_get_u8(h, "kb_lrn", &bv) == ESP_OK) kb_lrn = (bv != 0);
+        if (nvs_get_u8(h, "lan_dsc", &bv) == ESP_OK) lan_dsc = (bv != 0);
         nvs_close(h);
     }
+    s_ext_sleep_timeout_s = sleep_to;
+    s_ext_wakeup_min = wk_min;
+    s_ext_sensors_iv_s = sen_iv;
+    s_ext_alert_temp = al_tmp;
+    s_ext_alert_hum = al_hum;
+    s_ext_kb_cand = kb_cnd;
+    s_ext_kb_fuzzy = kb_fuz;
+    s_ext_kb_learn = kb_lrn;
+    s_ext_lan_discover = lan_dsc;
+    s_ext_loaded = true;
+#else
+    s_ext_loaded = true;
 #endif
 }
 
-static void ext_cfg_save(void)
+static void ext_cfg_save_locked(void)
 {
 #ifdef ESP_PLATFORM
-    nvs_handle_t h = 0;
-    if (nvs_open("sticky_push", NVS_READWRITE, &h) == ESP_OK) {
-        nvs_set_i32(h, "slp_to", s_ext_sleep_timeout_s);
-        nvs_set_i32(h, "wk_min", s_ext_wakeup_min);
-        nvs_set_i32(h, "sen_iv", s_ext_sensors_iv_s);
-        nvs_set_i32(h, "al_tmp", (int32_t)(s_ext_alert_temp * 10.0f));
-        nvs_set_i32(h, "al_hum", (int32_t)(s_ext_alert_hum * 10.0f));
-        nvs_set_i32(h, "kb_cnd", s_ext_kb_cand);
-        nvs_set_u8(h, "kb_fuz", s_ext_kb_fuzzy ? 1 : 0);
-        nvs_set_u8(h, "kb_lrn", s_ext_kb_learn ? 1 : 0);
-        nvs_set_u8(h, "lan_dsc", s_ext_lan_discover ? 1 : 0);
-        nvs_commit(h);
-        nvs_close(h);
+    if (muse_eink_util::ScopedNvsHandle h("sticky_push", NVS_READWRITE); h) {
+        bool dirty = false;
+        dirty |= muse_nvs_set_i32_if_changed(h, "slp_to", s_ext_sleep_timeout_s);
+        dirty |= muse_nvs_set_i32_if_changed(h, "wk_min", s_ext_wakeup_min);
+        dirty |= muse_nvs_set_i32_if_changed(h, "sen_iv", s_ext_sensors_iv_s);
+        dirty |= muse_nvs_set_i32_if_changed(h, "al_tmp", (int32_t)(s_ext_alert_temp * 10.0f));
+        dirty |= muse_nvs_set_i32_if_changed(h, "al_hum", (int32_t)(s_ext_alert_hum * 10.0f));
+        dirty |= muse_nvs_set_i32_if_changed(h, "kb_cnd", s_ext_kb_cand);
+        dirty |= muse_nvs_set_u8_if_changed(h, "kb_fuz", s_ext_kb_fuzzy ? 1 : 0);
+        dirty |= muse_nvs_set_u8_if_changed(h, "kb_lrn", s_ext_kb_learn ? 1 : 0);
+        dirty |= muse_nvs_set_u8_if_changed(h, "lan_dsc", s_ext_lan_discover ? 1 : 0);
+        if (dirty) nvs_commit(h);
     }
 #endif
 }
 
-extern "C" int sticky_settings_wakeup_interval_min(void) { ext_cfg_ensure(); return s_ext_wakeup_min; }
-extern "C" int sticky_settings_kb_cand_count(void) { ext_cfg_ensure(); return s_ext_kb_cand; }
-extern "C" bool sticky_settings_kb_fuzzy_tone(void) { ext_cfg_ensure(); return s_ext_kb_fuzzy; }
-extern "C" bool sticky_settings_kb_learning(void) { ext_cfg_ensure(); return s_ext_kb_learn; }
-extern "C" bool sticky_settings_lan_discover(void) { ext_cfg_ensure(); return s_ext_lan_discover; }
+extern "C" int sticky_settings_wakeup_interval_min(void)
+{
+    sticky_push_cfg_init();
+    SemaphoreHandle_t mtx = muse_eink_util::ensure_mutex(s_ext_mtx, s_ext_init_mux);
+    muse_eink_util::ScopedMutex lk(mtx);
+    ext_cfg_ensure_locked();
+    return s_ext_wakeup_min;
+}
+extern "C" int sticky_settings_kb_cand_count(void)
+{
+    sticky_push_cfg_init();
+    SemaphoreHandle_t mtx = muse_eink_util::ensure_mutex(s_ext_mtx, s_ext_init_mux);
+    muse_eink_util::ScopedMutex lk(mtx);
+    ext_cfg_ensure_locked();
+    return s_ext_kb_cand;
+}
+extern "C" void sticky_settings_set_kb_cand_count(int n)
+{
+    if (n < 3) n = 3;
+    if (n > 8) n = 8;
+    sticky_push_cfg_init();
+    SemaphoreHandle_t mtx = muse_eink_util::ensure_mutex(s_ext_mtx, s_ext_init_mux);
+    muse_eink_util::ScopedMutex lk(mtx);
+    ext_cfg_ensure_locked();
+    s_ext_kb_cand = n;
+    ext_cfg_save_locked();
+}
+extern "C" bool sticky_settings_kb_fuzzy_tone(void)
+{
+    sticky_push_cfg_init();
+    SemaphoreHandle_t mtx = muse_eink_util::ensure_mutex(s_ext_mtx, s_ext_init_mux);
+    muse_eink_util::ScopedMutex lk(mtx);
+    ext_cfg_ensure_locked();
+    return s_ext_kb_fuzzy;
+}
+extern "C" void sticky_settings_set_kb_fuzzy_tone(bool on)
+{
+    sticky_push_cfg_init();
+    SemaphoreHandle_t mtx = muse_eink_util::ensure_mutex(s_ext_mtx, s_ext_init_mux);
+    muse_eink_util::ScopedMutex lk(mtx);
+    ext_cfg_ensure_locked();
+    s_ext_kb_fuzzy = on;
+    ext_cfg_save_locked();
+}
+extern "C" bool sticky_settings_kb_learning(void)
+{
+    sticky_push_cfg_init();
+    SemaphoreHandle_t mtx = muse_eink_util::ensure_mutex(s_ext_mtx, s_ext_init_mux);
+    muse_eink_util::ScopedMutex lk(mtx);
+    ext_cfg_ensure_locked();
+    return s_ext_kb_learn;
+}
+extern "C" void sticky_settings_set_kb_learning(bool on)
+{
+    sticky_push_cfg_init();
+    SemaphoreHandle_t mtx = muse_eink_util::ensure_mutex(s_ext_mtx, s_ext_init_mux);
+    muse_eink_util::ScopedMutex lk(mtx);
+    ext_cfg_ensure_locked();
+    s_ext_kb_learn = on;
+    ext_cfg_save_locked();
+}
+extern "C" bool sticky_settings_lan_discover(void)
+{
+    sticky_push_cfg_init();
+    SemaphoreHandle_t mtx = muse_eink_util::ensure_mutex(s_ext_mtx, s_ext_init_mux);
+    muse_eink_util::ScopedMutex lk(mtx);
+    ext_cfg_ensure_locked();
+    return s_ext_lan_discover;
+}
+extern "C" void sticky_settings_set_lan_discover(bool on)
+{
+    sticky_push_cfg_init();
+    SemaphoreHandle_t mtx = muse_eink_util::ensure_mutex(s_ext_mtx, s_ext_init_mux);
+    muse_eink_util::ScopedMutex lk(mtx);
+    ext_cfg_ensure_locked();
+    s_ext_lan_discover = on;
+    ext_cfg_save_locked();
+}
+extern "C" int sticky_settings_sensors_interval_s(void)
+{
+    sticky_push_cfg_init();
+    SemaphoreHandle_t mtx = muse_eink_util::ensure_mutex(s_ext_mtx, s_ext_init_mux);
+    muse_eink_util::ScopedMutex lk(mtx);
+    ext_cfg_ensure_locked();
+    return s_ext_sensors_iv_s;
+}
+extern "C" void sticky_settings_set_sensors_interval_s(int sec)
+{
+    if (sec < 10) sec = 10;
+    if (sec > 3600) sec = 3600;
+    sticky_push_cfg_init();
+    SemaphoreHandle_t mtx = muse_eink_util::ensure_mutex(s_ext_mtx, s_ext_init_mux);
+    muse_eink_util::ScopedMutex lk(mtx);
+    ext_cfg_ensure_locked();
+    s_ext_sensors_iv_s = sec;
+    ext_cfg_save_locked();
+}
+extern "C" float sticky_settings_alert_temp(void)
+{
+    sticky_push_cfg_init();
+    SemaphoreHandle_t mtx = muse_eink_util::ensure_mutex(s_ext_mtx, s_ext_init_mux);
+    muse_eink_util::ScopedMutex lk(mtx);
+    ext_cfg_ensure_locked();
+    return s_ext_alert_temp;
+}
+extern "C" void sticky_settings_set_alert_temp(float c)
+{
+    if (c < 0.0f) c = 0.0f;
+    if (c > 80.0f) c = 80.0f;
+    sticky_push_cfg_init();
+    SemaphoreHandle_t mtx = muse_eink_util::ensure_mutex(s_ext_mtx, s_ext_init_mux);
+    muse_eink_util::ScopedMutex lk(mtx);
+    ext_cfg_ensure_locked();
+    s_ext_alert_temp = c;
+    ext_cfg_save_locked();
+}
+extern "C" float sticky_settings_alert_hum(void)
+{
+    sticky_push_cfg_init();
+    SemaphoreHandle_t mtx = muse_eink_util::ensure_mutex(s_ext_mtx, s_ext_init_mux);
+    muse_eink_util::ScopedMutex lk(mtx);
+    ext_cfg_ensure_locked();
+    return s_ext_alert_hum;
+}
+extern "C" void sticky_settings_set_alert_hum(float pct)
+{
+    if (pct < 0.0f) pct = 0.0f;
+    if (pct > 100.0f) pct = 100.0f;
+    sticky_push_cfg_init();
+    SemaphoreHandle_t mtx = muse_eink_util::ensure_mutex(s_ext_mtx, s_ext_init_mux);
+    muse_eink_util::ScopedMutex lk(mtx);
+    ext_cfg_ensure_locked();
+    s_ext_alert_hum = pct;
+    ext_cfg_save_locked();
+}
+extern "C" bool sticky_push_get_fallback_wallpaper(char *out_path, size_t cap)
+{
+    if (!out_path || cap < 8) return false;
+    out_path[0] = '\0';
+    /* Tier 1: pinned sleep wallpaper */
+    if (sticky_push_has_wallpaper()) {
+        strlcpy(out_path, "/storage/sleep_art/sleep_art.g4", cap);
+        return true;
+    }
+    /* Tier 2: newest image in /storage/push_img/ */
+    char paths[1][96] = {};
+    int64_t ts[1] = {};
+    if (sticky_push_list_images(paths, ts, 1) > 0 && paths[0][0]) {
+        strlcpy(out_path, paths[0], cap);
+        return true;
+    }
+    /* Tier 3: newest .g4 file in /sdcard/muse/wallpapers/ */
+    DIR *dir = opendir("/sdcard/muse/wallpapers");
+    if (dir) {
+        char best_path[96] = {};
+        time_t best_mtime = 0;
+        struct dirent *de = nullptr;
+        while ((de = readdir(dir)) != nullptr) {
+            if (!de->d_name[0] || de->d_name[0] == '.') continue;
+            size_t len = strlen(de->d_name);
+            if (len < 4 || strcasecmp(de->d_name + len - 3, ".g4") != 0) continue;
+            char full[96];
+            int nw = snprintf(full, sizeof(full), "/sdcard/muse/wallpapers/%s", de->d_name);
+            if (nw <= 0 || (size_t)nw >= sizeof(full)) continue;
+            struct stat st{};
+            if (stat(full, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+                if (!best_path[0] || st.st_mtime >= best_mtime) {
+                    best_mtime = st.st_mtime;
+                    strlcpy(best_path, full, sizeof(best_path));
+                }
+            }
+        }
+        closedir(dir);
+        if (best_path[0]) {
+            strlcpy(out_path, best_path, cap);
+            return true;
+        }
+    }
+    return false;
+}
 
 extern "C" cJSON *sticky_settings_get_json(cJSON *keys_arr)
 {
     (void)keys_arr;
-    ext_cfg_ensure();
+    sticky_push_cfg_init();
+    int sleep_to = 600, wk_min = 60, sen_iv = 300, kb_cnd = 5;
+    float al_tmp = 0.0f, al_hum = 0.0f;
+    bool kb_fuz = true, kb_lrn = true, lan_dsc = false;
+    {
+        SemaphoreHandle_t mtx = muse_eink_util::ensure_mutex(s_ext_mtx, s_ext_init_mux);
+        muse_eink_util::ScopedMutex lk(mtx);
+        ext_cfg_ensure_locked();
+        sleep_to = s_ext_sleep_timeout_s;
+        wk_min = s_ext_wakeup_min;
+        sen_iv = s_ext_sensors_iv_s;
+        al_tmp = s_ext_alert_temp;
+        al_hum = s_ext_alert_hum;
+        kb_cnd = s_ext_kb_cand;
+        kb_fuz = s_ext_kb_fuzzy;
+        kb_lrn = s_ext_kb_learn;
+        lan_dsc = s_ext_lan_discover;
+    }
     sticky_dnd_cfg_t dnd{};
     sticky_dnd_get(&dnd);
     cJSON *root = cJSON_CreateObject();
@@ -845,24 +1326,27 @@ extern "C" cJSON *sticky_settings_get_json(cJSON *keys_arr)
     cJSON_AddNumberToObject(d, "start", dnd.start_hour);
     cJSON_AddNumberToObject(d, "end", dnd.end_hour);
     cJSON_AddBoolToObject(d, "urgent_bypass", dnd.urgent_bypass);
-    cJSON_AddNumberToObject(root, "sleep_timeout_s", s_ext_sleep_timeout_s);
-    cJSON_AddNumberToObject(root, "wakeup_interval_min", s_ext_wakeup_min);
+#ifdef ESP_PLATFORM
+    int live_sleep_s = muse_settings_sleep_s();
+    cJSON_AddNumberToObject(root, "sleep_timeout_s", live_sleep_s > 0 ? live_sleep_s : sleep_to);
+#else
+    cJSON_AddNumberToObject(root, "sleep_timeout_s", sleep_to);
+#endif
+    cJSON_AddNumberToObject(root, "wakeup_interval_min", wk_min);
     cJSON_AddBoolToObject(root, "buzzer_muted", sticky_settings_buzzer_muted());
     cJSON_AddBoolToObject(root, "save_push_images", sticky_settings_save_push_images());
-    cJSON_AddNumberToObject(root, "sensors_interval_s", s_ext_sensors_iv_s);
-    cJSON_AddNumberToObject(root, "alert_temp", s_ext_alert_temp);
-    cJSON_AddNumberToObject(root, "alert_humidity", s_ext_alert_hum);
-    cJSON_AddNumberToObject(root, "kb_candidate_count", s_ext_kb_cand);
-    cJSON_AddBoolToObject(root, "kb_fuzzy_tone", s_ext_kb_fuzzy);
-    cJSON_AddBoolToObject(root, "kb_learning", s_ext_kb_learn);
-    cJSON_AddBoolToObject(root, "lan_discover", s_ext_lan_discover);
+    cJSON_AddNumberToObject(root, "sensors_interval_s", sen_iv);
+    cJSON_AddNumberToObject(root, "alert_temp", al_tmp);
+    cJSON_AddNumberToObject(root, "alert_humidity", al_hum);
+    cJSON_AddNumberToObject(root, "kb_candidate_count", kb_cnd);
+    cJSON_AddBoolToObject(root, "kb_fuzzy_tone", kb_fuz);
+    cJSON_AddBoolToObject(root, "kb_learning", kb_lrn);
+    cJSON_AddBoolToObject(root, "lan_discover", lan_dsc);
     {
         bool fh_ok = false;
-        nvs_handle_t h = 0;
-        if (nvs_open("sticky_stk", NVS_READONLY, &h) == ESP_OK) {
+        if (muse_eink_util::ScopedNvsHandle h("sticky_stk", NVS_READONLY); h) {
             size_t len = 0;
             if (nvs_get_str(h, "finnhub_key", nullptr, &len) == ESP_OK && len > 1) fh_ok = true;
-            nvs_close(h);
         }
         cJSON_AddBoolToObject(root, "finnhub_configured", fh_ok);
     }
@@ -872,12 +1356,12 @@ extern "C" cJSON *sticky_settings_get_json(cJSON *keys_arr)
 
 extern "C" bool sticky_settings_set_json(cJSON *params, int *out_applied)
 {
-    ext_cfg_ensure();
-    int applied = 0;
     if (!params || !cJSON_IsObject(params)) {
         if (out_applied) *out_applied = 0;
         return false;
     }
+    sticky_push_cfg_init();
+    int applied = 0;
     cJSON *dnd_j = cJSON_GetObjectItem(params, "dnd");
     if (cJSON_IsObject(dnd_j)) {
         sticky_dnd_cfg_t dnd{};
@@ -896,52 +1380,67 @@ extern "C" bool sticky_settings_set_json(cJSON *params, int *out_applied)
     if (cJSON_IsBool(bm)) { sticky_settings_set_buzzer_muted(cJSON_IsTrue(bm)); applied++; }
     cJSON *si = cJSON_GetObjectItem(params, "save_push_images");
     if (cJSON_IsBool(si)) { sticky_settings_set_save_push_images(cJSON_IsTrue(si)); applied++; }
+    cJSON *uto = cJSON_GetObjectItem(params, "usb_temp_offset");
+    if (cJSON_IsNumber(uto)) { sticky_set_usb_temp_offset_c((float)uto->valuedouble); applied++; }
+
+    SemaphoreHandle_t mtx = muse_eink_util::ensure_mutex(s_ext_mtx, s_ext_init_mux);
+    muse_eink_util::ScopedMutex lk(mtx);
+    ext_cfg_ensure_locked();
+    int ext_applied = 0;
     cJSON *st_to = cJSON_GetObjectItem(params, "sleep_timeout_s");
     if (cJSON_IsNumber(st_to) && st_to->valueint >= 30 && st_to->valueint <= 86400) {
-        s_ext_sleep_timeout_s = st_to->valueint; applied++;
+        s_ext_sleep_timeout_s = st_to->valueint;
+#ifdef ESP_PLATFORM
+        muse_settings_set_sleep_s(st_to->valueint);
+#endif
+        ext_applied++;
     }
     cJSON *wk = cJSON_GetObjectItem(params, "wakeup_interval_min");
     if (cJSON_IsNumber(wk) && wk->valueint >= 0 && wk->valueint <= 1440) {
-        s_ext_wakeup_min = wk->valueint; applied++;
+        s_ext_wakeup_min = wk->valueint; ext_applied++;
     }
     cJSON *siv = cJSON_GetObjectItem(params, "sensors_interval_s");
+    if (!cJSON_IsNumber(siv)) siv = cJSON_GetObjectItem(params, "interval_s");
     if (cJSON_IsNumber(siv) && siv->valueint >= 10 && siv->valueint <= 86400) {
-        s_ext_sensors_iv_s = siv->valueint; applied++;
+        s_ext_sensors_iv_s = siv->valueint; ext_applied++;
     }
     cJSON *at = cJSON_GetObjectItem(params, "alert_temp");
-    if (cJSON_IsNumber(at)) { s_ext_alert_temp = (float)at->valuedouble; applied++; }
+    if (cJSON_IsNumber(at)) { s_ext_alert_temp = (float)at->valuedouble; ext_applied++; }
     cJSON *ah = cJSON_GetObjectItem(params, "alert_humidity");
-    if (cJSON_IsNumber(ah)) { s_ext_alert_hum = (float)ah->valuedouble; applied++; }
+    if (cJSON_IsNumber(ah)) { s_ext_alert_hum = (float)ah->valuedouble; ext_applied++; }
     cJSON *kc = cJSON_GetObjectItem(params, "kb_candidate_count");
-    if (cJSON_IsNumber(kc) && kc->valueint >= 3 && kc->valueint <= 9) { s_ext_kb_cand = kc->valueint; applied++; }
+    if (!cJSON_IsNumber(kc)) kc = cJSON_GetObjectItem(params, "candidate_count");
+    if (cJSON_IsNumber(kc) && kc->valueint >= 3 && kc->valueint <= 9) { s_ext_kb_cand = kc->valueint; ext_applied++; }
     cJSON *kf = cJSON_GetObjectItem(params, "kb_fuzzy_tone");
-    if (cJSON_IsBool(kf)) { s_ext_kb_fuzzy = cJSON_IsTrue(kf); applied++; }
+    if (!cJSON_IsBool(kf)) kf = cJSON_GetObjectItem(params, "fuzzy_tone");
+    if (cJSON_IsBool(kf)) { s_ext_kb_fuzzy = cJSON_IsTrue(kf); ext_applied++; }
     cJSON *fhk = cJSON_GetObjectItem(params, "finnhub_key");
     if (cJSON_IsString(fhk) && fhk->valuestring) {
         const char *kv = fhk->valuestring;
         size_t klen = strlen(kv);
         bool clean = (klen <= 96);
         for (size_t i = 0; i < klen && clean; i++) {
-            if ((unsigned char)kv[i] < 0x20 || (unsigned char)kv[i] >= 0x7f) clean = false;
+            unsigned char ch = (unsigned char)kv[i];
+            if (ch <= 0x20 || ch >= 0x7f || ch == '&' || ch == '#' || ch == '?' || ch == '/' || ch == '\\') {
+                clean = false;
+            }
         }
         if (clean) {
-            nvs_handle_t h = 0;
-            if (nvs_open("sticky_stk", NVS_READWRITE, &h) == ESP_OK) {
+            if (muse_eink_util::ScopedNvsHandle h("sticky_stk", NVS_READWRITE); h) {
                 if (klen == 0) nvs_erase_key(h, "finnhub_key");
                 else nvs_set_str(h, "finnhub_key", kv);
                 nvs_commit(h);
-                nvs_close(h);
                 applied++;
             }
         }
     }
     cJSON *kl = cJSON_GetObjectItem(params, "kb_learning");
-    if (cJSON_IsBool(kl)) { s_ext_kb_learn = cJSON_IsTrue(kl); applied++; }
+    if (!cJSON_IsBool(kl)) kl = cJSON_GetObjectItem(params, "learning");
+    if (cJSON_IsBool(kl)) { s_ext_kb_learn = cJSON_IsTrue(kl); ext_applied++; }
     cJSON *ld = cJSON_GetObjectItem(params, "lan_discover");
-    if (cJSON_IsBool(ld)) { s_ext_lan_discover = cJSON_IsTrue(ld); applied++; }
-    cJSON *uto = cJSON_GetObjectItem(params, "usb_temp_offset");
-    if (cJSON_IsNumber(uto)) { sticky_set_usb_temp_offset_c((float)uto->valuedouble); applied++; }
-    if (applied > 0) ext_cfg_save();
+    if (cJSON_IsBool(ld)) { s_ext_lan_discover = cJSON_IsTrue(ld); ext_applied++; }
+    if (ext_applied > 0) ext_cfg_save_locked();
+    applied += ext_applied;
     if (out_applied) *out_applied = applied;
     return true;
 }
@@ -950,8 +1449,7 @@ extern "C" cJSON *sticky_quick_reply_get_json(void)
 {
     cJSON *arr = nullptr;
 #ifdef ESP_PLATFORM
-    nvs_handle_t h = 0;
-    if (nvs_open("sticky_qr", NVS_READONLY, &h) == ESP_OK) {
+    if (muse_eink_util::ScopedNvsHandle h("sticky_qr", NVS_READONLY); h) {
         size_t len = 0;
         if (nvs_get_str(h, "items", nullptr, &len) == ESP_OK && len > 2 && len <= 1024) {
             char *buf = (char *)malloc(len);
@@ -962,7 +1460,6 @@ extern "C" cJSON *sticky_quick_reply_get_json(void)
                 free(buf);
             }
         }
-        nvs_close(h);
     }
 #endif
     if (!arr || !cJSON_IsArray(arr)) {
@@ -988,20 +1485,25 @@ extern "C" bool sticky_quick_reply_set_json(cJSON *items_arr, const char **err_m
         return false;
     }
     cJSON *clean = cJSON_CreateArray();
+    if (!clean) {
+        if (err_msg) *err_msg = "out of memory";
+        return false;
+    }
     for (int i = 0; i < n; i++) {
         cJSON *it = cJSON_GetArrayItem(items_arr, i);
         if (!cJSON_IsString(it) || !it->valuestring || !it->valuestring[0]) continue;
         char tmp[128];
         sticky_sanitize_utf8(it->valuestring, tmp, sizeof(tmp));
-        /* cap to 32 UTF-8 codepoints */
+        /* cap to 32 UTF-8 codepoints safely */
         int cp = 0;
         size_t p = 0;
         while (tmp[p] && cp < 32) {
             uint8_t c = (uint8_t)tmp[p];
-            if ((c & 0x80) == 0) p += 1;
-            else if ((c & 0xE0) == 0xC0) p += 2;
-            else if ((c & 0xF0) == 0xE0) p += 3;
-            else p += 4;
+            size_t cl = ((c & 0x80) == 0) ? 1 : (((c & 0xE0) == 0xC0) ? 2 : (((c & 0xF0) == 0xE0) ? 3 : 4));
+            size_t step = 0;
+            while (step < cl && tmp[p + step]) step++;
+            if (step == 0) break;
+            p += step;
             cp++;
         }
         if (p < sizeof(tmp)) tmp[p] = '\0';
@@ -1013,12 +1515,15 @@ extern "C" bool sticky_quick_reply_set_json(cJSON *items_arr, const char **err_m
         if (err_msg) *err_msg = "out of memory";
         return false;
     }
+    if (strlen(printed) >= 1024) {
+        free(printed);
+        if (err_msg) *err_msg = "serialized quick replies exceed 1024B limit";
+        return false;
+    }
     bool ok = false;
 #ifdef ESP_PLATFORM
-    nvs_handle_t h = 0;
-    if (nvs_open("sticky_qr", NVS_READWRITE, &h) == ESP_OK) {
+    if (muse_eink_util::ScopedNvsHandle h("sticky_qr", NVS_READWRITE); h) {
         ok = (nvs_set_str(h, "items", printed) == ESP_OK && nvs_commit(h) == ESP_OK);
-        nvs_close(h);
     }
 #endif
     free(printed);
@@ -1029,6 +1534,9 @@ extern "C" bool sticky_quick_reply_set_json(cJSON *items_arr, const char **err_m
 
 /* ---- 8. PSRAM Diagnostic Log & Sensors History ---- */
 #ifdef ESP_PLATFORM
+static portMUX_TYPE s_diag_mux = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE s_sen_init_mux = portMUX_INITIALIZER_UNLOCKED;
+static SemaphoreHandle_t s_sen_mtx = nullptr;
 EXT_RAM_BSS_ATTR static char s_diag_ring[32][96];
 EXT_RAM_BSS_ATTR static uint32_t s_diag_seq = 0;
 
@@ -1037,6 +1545,7 @@ EXT_RAM_BSS_ATTR static StickySensorPt s_sen_ring[288];
 EXT_RAM_BSS_ATTR static uint32_t s_sen_count = 0;
 EXT_RAM_BSS_ATTR static uint32_t s_sen_head = 0;
 EXT_RAM_BSS_ATTR static int64_t s_sen_last_ts = 0;
+static int64_t s_sen_last_alert_ts = 0;
 #endif
 
 extern "C" void sticky_diag_log(const char *level, const char *msg)
@@ -1044,10 +1553,14 @@ extern "C" void sticky_diag_log(const char *level, const char *msg)
 #ifdef ESP_PLATFORM
     if (!msg) return;
     int64_t up = esp_timer_get_time() / 1000000LL;
+    char line[96];
+    snprintf(line, sizeof(line), "[%llds][%s] %.72s",
+             (long long)up, level ? level : "I", msg);
+    portENTER_CRITICAL(&s_diag_mux);
     uint32_t idx = s_diag_seq % 32;
     s_diag_seq++;
-    snprintf(s_diag_ring[idx], sizeof(s_diag_ring[0]), "[%llds][%s] %.72s",
-             (long long)up, level ? level : "I", msg);
+    memcpy(s_diag_ring[idx], line, sizeof(line));
+    portEXIT_CRITICAL(&s_diag_mux);
 #else
     (void)level; (void)msg;
 #endif
@@ -1058,11 +1571,20 @@ extern "C" cJSON *sticky_device_log_json(int lines, const char *level_filter)
     cJSON *arr = cJSON_CreateArray();
 #ifdef ESP_PLATFORM
     if (lines <= 0 || lines > 32) lines = 32;
+    char (*snap)[96] = static_cast<char (*)[96]>(muse_eink_util::psram_calloc(32, 96));
+    if (!snap) snap = static_cast<char (*)[96]>(calloc(32, 96));
+    if (!snap) return arr;
+    uint32_t got = 0;
+    portENTER_CRITICAL(&s_diag_mux);
     uint32_t avail = s_diag_seq < 32 ? s_diag_seq : 32;
-    if ((uint32_t)lines > avail) lines = (int)avail;
-    uint32_t start = (s_diag_seq >= (uint32_t)lines) ? (s_diag_seq - (uint32_t)lines) : 0;
-    for (uint32_t s = start; s < s_diag_seq; s++) {
-        const char *line = s_diag_ring[s % 32];
+    uint32_t want = ((uint32_t)lines > avail) ? avail : (uint32_t)lines;
+    uint32_t start = (s_diag_seq >= want) ? (s_diag_seq - want) : 0;
+    for (uint32_t s = start; s < s_diag_seq && got < 32; s++) {
+        memcpy(snap[got++], s_diag_ring[s % 32], 96);
+    }
+    portEXIT_CRITICAL(&s_diag_mux);
+    for (uint32_t i = 0; i < got; i++) {
+        const char *line = snap[i];
         if (!line[0]) continue;
         if (level_filter && level_filter[0]) {
             char pat[16];
@@ -1071,6 +1593,7 @@ extern "C" cJSON *sticky_device_log_json(int lines, const char *level_filter)
         }
         cJSON_AddItemToArray(arr, cJSON_CreateString(line));
     }
+    free(snap);
 #else
     (void)lines; (void)level_filter;
 #endif
@@ -1079,7 +1602,7 @@ extern "C" cJSON *sticky_device_log_json(int lines, const char *level_filter)
 
 static bool s_sen_preloaded = false;
 
-static void sensors_preload_from_sd(void)
+static void sensors_preload_from_sd_locked(void)
 {
 #ifdef ESP_PLATFORM
     if (s_sen_preloaded) return;
@@ -1106,24 +1629,63 @@ static void sensors_preload_from_sd(void)
 extern "C" void sticky_sensors_record(float temp_c, float hum_pct)
 {
 #ifdef ESP_PLATFORM
-    ext_cfg_ensure();
-    sensors_preload_from_sd();
+    sticky_push_cfg_init();
+    int sen_iv = 300;
+    float alert_temp = 0.0f;
+    float alert_hum = 0.0f;
+    {
+        SemaphoreHandle_t emtx = muse_eink_util::ensure_mutex(s_ext_mtx, s_ext_init_mux);
+        muse_eink_util::ScopedMutex elk(emtx);
+        ext_cfg_ensure_locked();
+        sen_iv = s_ext_sensors_iv_s;
+        alert_temp = s_ext_alert_temp;
+        alert_hum = s_ext_alert_hum;
+    }
+    muse_eink_util::ensure_mutex(s_sen_mtx, s_sen_init_mux);
+    if (!s_sen_mtx || xSemaphoreTake(s_sen_mtx, pdMS_TO_TICKS(100)) != pdTRUE) return;
+    sensors_preload_from_sd_locked();
     int64_t now = (int64_t)time(NULL);
     if (now < 1700000000LL) now = esp_timer_get_time() / 1000000LL;
-    if (s_sen_last_ts != 0 && (now - s_sen_last_ts) < s_ext_sensors_iv_s) return;
+    if (s_sen_last_ts != 0 && now >= s_sen_last_ts && (now - s_sen_last_ts) < sen_iv) {
+        xSemaphoreGive(s_sen_mtx);
+        return;
+    }
     s_sen_last_ts = now;
     s_sen_ring[s_sen_head] = {now, temp_c, hum_pct};
     s_sen_head = (s_sen_head + 1) % 288;
     if (s_sen_count < 288) s_sen_count++;
 
+    bool alert_hit = (alert_temp > 0.0f && temp_c >= alert_temp) ||
+                     (alert_hum > 0.0f && hum_pct >= alert_hum);
+    bool emit_alert = false;
+    if (alert_hit && (s_sen_last_alert_ts == 0 || (now - s_sen_last_alert_ts) >= 900)) {
+        s_sen_last_alert_ts = now;
+        emit_alert = true;
+    }
+
     struct stat st{};
     if (stat("/sdcard", &st) == 0) {
         ensure_dir("/sdcard/muse");
         ensure_dir("/sdcard/muse/logs");
+        struct stat sct{};
+        if (stat("/sdcard/muse/logs/sensors.csv", &sct) == 0 && sct.st_size >= (1024 * 1024)) {
+            remove("/sdcard/muse/logs/sensors.csv.1");
+            rename("/sdcard/muse/logs/sensors.csv", "/sdcard/muse/logs/sensors.csv.1");
+        }
         FILE *fp = fopen("/sdcard/muse/logs/sensors.csv", "a");
         if (fp) {
             fprintf(fp, "%lld,%.2f,%.2f\n", (long long)now, temp_c, hum_pct);
             fclose(fp);
+        }
+    }
+    xSemaphoreGive(s_sen_mtx);
+
+    if (emit_alert) {
+        char amsg[72];
+        snprintf(amsg, sizeof(amsg), "sensor alert: %.1fC / %.1f%%RH", temp_c, hum_pct);
+        sticky_diag_log("W", amsg);
+        if (!sticky_dnd_is_active()) {
+            sticky_buzzer_beep_async(80);
         }
     }
 #else
@@ -1135,7 +1697,9 @@ extern "C" cJSON *sticky_sensors_history_json(int hours, int interval_s)
 {
     cJSON *arr = cJSON_CreateArray();
 #ifdef ESP_PLATFORM
-    sensors_preload_from_sd();
+    muse_eink_util::ensure_mutex(s_sen_mtx, s_sen_init_mux);
+    if (!s_sen_mtx || xSemaphoreTake(s_sen_mtx, pdMS_TO_TICKS(200)) != pdTRUE) return arr;
+    sensors_preload_from_sd_locked();
     if (hours <= 0) hours = 24;
     if (interval_s < 0) interval_s = 0;
     int64_t now = (int64_t)time(NULL);
@@ -1154,6 +1718,7 @@ extern "C" cJSON *sticky_sensors_history_json(int hours, int interval_s)
         cJSON_AddNumberToObject(o, "humidity", (double)pt.hum);
         cJSON_AddItemToArray(arr, o);
     }
+    xSemaphoreGive(s_sen_mtx);
 #else
     (void)hours; (void)interval_s;
 #endif
@@ -1163,11 +1728,10 @@ extern "C" cJSON *sticky_sensors_history_json(int hours, int interval_s)
 /* ---- 9. Safe /sdcard/muse & /storage File Operations ---- */
 extern "C" bool sticky_normalize_muse_path(const char *raw_path, char *out_path, size_t out_cap, bool write_op)
 {
-    (void)write_op;
     if (!raw_path || !raw_path[0] || !out_path || out_cap < 32) return false;
     if (strstr(raw_path, "..")) return false;
     for (const char *q = raw_path; *q; q++) {
-        if ((unsigned char)*q < 0x20) return false;
+        if ((unsigned char)*q < 0x20 || *q == '\\') return false;
     }
     const char *p = raw_path;
     int nw = -1;
@@ -1190,6 +1754,33 @@ extern "C" bool sticky_normalize_muse_path(const char *raw_path, char *out_path,
     size_t len = (size_t)nw;
     while (len > 1 && out_path[len - 1] == '/') {
         out_path[--len] = '\0';
+    }
+    /* P0-3: never expose credential file via remote file tools (trim FAT trailing dots/spaces) */
+    const char *base = strrchr(out_path, '/');
+    base = base ? (base + 1) : out_path;
+    char base_norm[64] = {};
+    strlcpy(base_norm, base, sizeof(base_norm));
+    size_t bl = strlen(base_norm);
+    while (bl > 0 && (base_norm[bl - 1] == ' ' || base_norm[bl - 1] == '.')) {
+        base_norm[--bl] = '\0';
+    }
+    if (strcasecmp(base_norm, "stock_api.txt") == 0 ||
+        strncasecmp(base_norm, "stock_~", 7) == 0) {
+        out_path[0] = '\0';
+        return false;
+    }
+    /* P0-3: enforce directory allowlist on BOTH reads and writes (never expose /sdcard root or /storage/vault) */
+    const bool allowed = (strcmp(out_path, "/sdcard/muse") == 0 ||
+                          strncmp(out_path, "/sdcard/muse/", 13) == 0 ||
+                          strcmp(out_path, "/storage/push_img") == 0 ||
+                          strncmp(out_path, "/storage/push_img/", 18) == 0 ||
+                          strcmp(out_path, "/storage/sleep_art") == 0 ||
+                          strncmp(out_path, "/storage/sleep_art/", 19) == 0 ||
+                          (!write_op && (strcmp(out_path, "/storage/images") == 0 ||
+                                         strncmp(out_path, "/storage/images/", 16) == 0)));
+    if (!allowed) {
+        out_path[0] = '\0';
+        return false;
     }
     return true;
 }
@@ -1250,6 +1841,10 @@ extern "C" bool sticky_files_write_b64(const char *path, const char *data_b64, i
         if (err_code) *err_code = "invalid_params";
         return false;
     }
+    if (offset < 0 || offset > (4LL * 1024LL * 1024LL)) {
+        if (err_code) *err_code = "invalid_params";
+        return false;
+    }
     if (strncmp(norm, "/sdcard", 7) == 0) {
         struct stat sd_st{};
         if (stat("/sdcard", &sd_st) != 0) {
@@ -1266,7 +1861,7 @@ extern "C" bool sticky_files_write_b64(const char *path, const char *data_b64, i
         return false;
     }
     size_t dec_cap = (b64_len * 3) / 4 + 8;
-    uint8_t *buf = (uint8_t *)heap_caps_malloc(dec_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint8_t *buf = (uint8_t *)muse_eink_util::psram_malloc(dec_cap);
     if (!buf) buf = (uint8_t *)malloc(dec_cap);
     if (!buf) {
         if (err_code) *err_code = "out_of_memory";
@@ -1302,6 +1897,30 @@ extern "C" bool sticky_files_write_b64(const char *path, const char *data_b64, i
         *slash = '\0';
         ensure_dir(parent);
     }
+    if (!append && offset == 0) {
+        char tmp[256];
+        if (snprintf(tmp, sizeof(tmp), "%s.tmp", norm) < (int)sizeof(tmp)) {
+            FILE *fp = fopen(tmp, "wb");
+            if (!fp) {
+                free(buf);
+                if (err_code) *err_code = "unavailable";
+                return false;
+            }
+            size_t wr = (dec_len > 0) ? fwrite(buf, 1, dec_len, fp) : 0;
+            bool ok = (wr == dec_len) && fflush_fsync_close(fp);
+            free(buf);
+            if (!ok || !atomic_replace_from_tmp(tmp, norm)) {
+                unlink(tmp);
+                if (out_bytes) *out_bytes = 0;
+                if (err_code) *err_code = "io_error";
+                return false;
+            }
+            if (out_bytes) *out_bytes = wr;
+            return true;
+        }
+    }
+    struct stat st_ex{};
+    bool existed = (stat(norm, &st_ex) == 0);
     const char *mode = append ? "ab" : (offset > 0 ? "r+b" : "wb");
     FILE *fp = fopen(norm, mode);
     if (!fp && offset > 0) fp = fopen(norm, "wb");
@@ -1310,12 +1929,18 @@ extern "C" bool sticky_files_write_b64(const char *path, const char *data_b64, i
         if (err_code) *err_code = "unavailable";
         return false;
     }
-    if (!append && offset > 0) fseek(fp, (long)offset, SEEK_SET);
-    size_t wr = fwrite(buf, 1, dec_len, fp);
-    int cls = fclose(fp);
+    if (!append && offset > 0 && fseek(fp, (long)offset, SEEK_SET) != 0) {
+        fclose(fp);
+        free(buf);
+        if (err_code) *err_code = "io_error";
+        return false;
+    }
+    size_t wr = (dec_len > 0) ? fwrite(buf, 1, dec_len, fp) : 0;
+    bool closed = fflush_fsync_close(fp);
     free(buf);
     if (out_bytes) *out_bytes = wr;
-    if (wr != dec_len || cls != 0) {
+    if (wr != dec_len || !closed) {
+        if (!existed) unlink(norm);
         if (err_code) *err_code = "io_error";
         return false;
     }
@@ -1357,9 +1982,13 @@ extern "C" cJSON *sticky_files_read_b64(const char *path, int64_t offset, size_t
         return nullptr;
     }
     if (offset > total) offset = total;
-    fseek(fp, (long)offset, SEEK_SET);
+    if (fseek(fp, (long)offset, SEEK_SET) != 0) {
+        fclose(fp);
+        if (err_code) *err_code = "io_error";
+        return nullptr;
+    }
 
-    uint8_t *raw = (uint8_t *)heap_caps_malloc(length + 4, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint8_t *raw = (uint8_t *)muse_eink_util::psram_malloc(length + 4);
     if (!raw) raw = (uint8_t *)malloc(length + 4);
     if (!raw) {
         fclose(fp);
@@ -1371,7 +2000,7 @@ extern "C" cJSON *sticky_files_read_b64(const char *path, int64_t offset, size_t
     fclose(fp);
 
     size_t b64_cap = ((rd + 2) / 3) * 4 + 8;
-    unsigned char *b64 = (unsigned char *)heap_caps_malloc(b64_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    unsigned char *b64 = (unsigned char *)muse_eink_util::psram_malloc(b64_cap);
     if (!b64) b64 = (unsigned char *)malloc(b64_cap);
     if (!b64) {
         free(raw);
@@ -1379,11 +2008,21 @@ extern "C" cJSON *sticky_files_read_b64(const char *path, int64_t offset, size_t
         return nullptr;
     }
     size_t olen = 0;
-    mbedtls_base64_encode(b64, b64_cap, &olen, raw, rd);
+    if (mbedtls_base64_encode(b64, b64_cap, &olen, raw, rd) != 0 || olen >= b64_cap) {
+        free(raw);
+        free(b64);
+        if (err_code) *err_code = "io_error";
+        return nullptr;
+    }
     b64[olen] = '\0';
     free(raw);
 
     cJSON *res = cJSON_CreateObject();
+    if (!res) {
+        free(b64);
+        if (err_code) *err_code = "out_of_memory";
+        return nullptr;
+    }
     cJSON_AddStringToObject(res, "data_b64", (const char *)b64);
     cJSON_AddNumberToObject(res, "bytes", (double)rd);
     cJSON_AddBoolToObject(res, "eof", eof);
@@ -1429,17 +2068,23 @@ extern "C" bool sticky_files_mkdir(const char *path, const char **err_code)
     return false;
 }
 
-/* ---- 10. User Zhuyin Dictionary (NVS sticky_kbd/ctx_v1) ---- */
+/* ---- 10. User Zhuyin Dictionary (NVS taurus_ime/ctx_v1, sticky_kbd fallback, canonical word\tscore\n) ---- */
+struct DictEntry {
+    char word[16];
+    int freq;
+};
+
 static bool load_ctx_csv(char *buf, size_t cap)
 {
     buf[0] = '\0';
 #ifdef ESP_PLATFORM
-    nvs_handle_t nh = 0;
-    if (nvs_open("taurus_ime", NVS_READONLY, &nh) == ESP_OK) {
+    if (muse_eink_util::ScopedNvsHandle nh("taurus_ime", NVS_READONLY); nh) {
         size_t len = cap;
-        bool ok = (nvs_get_str(nh, "ctx_v1", buf, &len) == ESP_OK);
-        nvs_close(nh);
-        return ok;
+        if (nvs_get_str(nh, "ctx_v1", buf, &len) == ESP_OK && buf[0]) return true;
+    }
+    if (muse_eink_util::ScopedNvsHandle nh("sticky_kbd", NVS_READONLY); nh) {
+        size_t len = cap;
+        if (nvs_get_str(nh, "ctx_v1", buf, &len) == ESP_OK && buf[0]) return true;
     }
 #endif
     return false;
@@ -1448,49 +2093,122 @@ static bool load_ctx_csv(char *buf, size_t cap)
 static bool save_ctx_csv(const char *csv)
 {
 #ifdef ESP_PLATFORM
-    nvs_handle_t nh = 0;
-    if (nvs_open("taurus_ime", NVS_READWRITE, &nh) == ESP_OK) {
-        bool ok = (nvs_set_str(nh, "ctx_v1", csv ? csv : "") == ESP_OK && nvs_commit(nh) == ESP_OK);
-        nvs_close(nh);
-        return ok;
+    if (muse_eink_util::ScopedNvsHandle nh("taurus_ime", NVS_READWRITE); nh) {
+        return (nvs_set_str(nh, "ctx_v1", csv ? csv : "") == ESP_OK && nvs_commit(nh) == ESP_OK);
     }
 #endif
     return false;
 }
 
+static bool sanitize_dict_word(const char *raw, char *out, size_t cap)
+{
+    if (!raw || !out || cap < 2) return false;
+    while (*raw == ' ' || *raw == '\t' || *raw == '\r' || *raw == '\n') ++raw;
+    size_t n = 0;
+    for (const unsigned char *p = (const unsigned char *)raw; *p && n + 1 < cap; ++p) {
+        if (*p < 0x20 || *p == 0x7F || *p == '\t' || *p == ',' || *p == ';') return false;
+        out[n++] = (char)*p;
+    }
+    while (n > 0 && out[n - 1] == ' ') --n;
+    out[n] = '\0';
+    return n > 0;
+}
+
+static int parse_dict_entries(const char *src, DictEntry *entries, int cur_cnt, int max_cnt)
+{
+    if (!src || !entries || max_cnt <= 0) return cur_cnt;
+    int cnt = cur_cnt;
+    const char *p = src;
+    while (*p) {
+        while (*p == '\n' || *p == '\r' || *p == ';' || *p == ' ') ++p;
+        if (!*p) break;
+        const char *end = p;
+        while (*end && *end != '\n' && *end != '\r' && *end != ';') ++end;
+        size_t line_len = (size_t)(end - p);
+        if (line_len > 0) {
+            char line[64] = {};
+            size_t cp = line_len < sizeof(line) - 1 ? line_len : sizeof(line) - 1;
+            memcpy(line, p, cp);
+            line[cp] = '\0';
+            char *sep = strchr(line, '\t');
+            if (!sep) sep = strchr(line, ',');
+            int freq = 1;
+            if (sep) {
+                *sep = '\0';
+                errno = 0;
+                char *endp = nullptr;
+                long parsed = strtol(sep + 1, &endp, 10);
+                if (endp != sep + 1 && errno == 0 && parsed > 0) {
+                    freq = (parsed > 65000) ? 65000 : (int)parsed;
+                }
+            }
+            char wclean[16] = {};
+            if (sanitize_dict_word(line, wclean, sizeof(wclean))) {
+                bool found = false;
+                for (int i = 0; i < cnt; ++i) {
+                    if (strcmp(entries[i].word, wclean) == 0) {
+                        if (freq > entries[i].freq) entries[i].freq = freq;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found && cnt < max_cnt) {
+                    strlcpy(entries[cnt].word, wclean, sizeof(entries[cnt].word));
+                    entries[cnt].freq = freq;
+                    cnt++;
+                }
+            }
+        }
+        p = *end ? (end + 1) : end;
+    }
+    return cnt;
+}
+
+static size_t format_dict_canonical(const DictEntry *entries, int cnt, char *out, size_t cap, int *out_written_cnt)
+{
+    if (!out || cap == 0) return 0;
+    out[0] = '\0';
+    size_t pos = 0;
+    int written = 0;
+    for (int i = 0; i < cnt; ++i) {
+        if (!entries[i].word[0]) continue;
+        int n = snprintf(out + pos, cap - pos, "%s\t%d\n", entries[i].word, entries[i].freq > 0 ? entries[i].freq : 1);
+        if (n <= 0 || pos + (size_t)n >= cap) break;
+        pos += (size_t)n;
+        written++;
+    }
+    out[pos] = '\0';
+    if (out_written_cnt) *out_written_cnt = written;
+    return pos;
+}
+
 extern "C" cJSON *sticky_dict_list_json(int limit, int offset)
 {
     cJSON *arr = cJSON_CreateArray();
+    if (!arr) return nullptr;
     char *buf = (char *)malloc(2048);
-    if (!buf) return arr;
+    DictEntry *entries = (DictEntry *)calloc(64, sizeof(DictEntry));
+    if (!buf || !entries) {
+        free(buf);
+        free(entries);
+        return arr;
+    }
     load_ctx_csv(buf, 2048);
+    int total = parse_dict_entries(buf, entries, 0, 64);
     if (limit <= 0 || limit > 100) limit = 50;
     if (offset < 0) offset = 0;
 
-    int idx = 0, added = 0;
-    char *saveptr = nullptr;
-    char *tok = strtok_r(buf, ";\n", &saveptr);
-    while (tok) {
-        char *comma = strchr(tok, ',');
-        if (comma && comma != tok) {
-            *comma = '\0';
-            errno = 0;
-            char *endp = nullptr;
-            long parsed = strtol(comma + 1, &endp, 10);
-            int freq = (endp != comma + 1 && errno == 0 && parsed >= 0 && parsed <= 1000000)
-                           ? static_cast<int>(parsed)
-                           : (parsed > 1000000 ? 1000000 : 0);
-            if (idx++ >= offset && added < limit) {
-                cJSON *o = cJSON_CreateObject();
-                cJSON_AddStringToObject(o, "word", tok);
-                cJSON_AddNumberToObject(o, "freq", freq);
-                cJSON_AddItemToArray(arr, o);
-                added++;
-            }
-        }
-        tok = strtok_r(nullptr, ";\n", &saveptr);
+    int added = 0;
+    for (int i = offset; i < total && added < limit; ++i) {
+        cJSON *o = cJSON_CreateObject();
+        if (!o) break;
+        cJSON_AddStringToObject(o, "word", entries[i].word);
+        cJSON_AddNumberToObject(o, "freq", entries[i].freq);
+        cJSON_AddItemToArray(arr, o);
+        added++;
     }
     free(buf);
+    free(entries);
     return arr;
 }
 
@@ -1498,10 +2216,18 @@ extern "C" cJSON *sticky_dict_export_json(const char **err_code)
 {
     (void)err_code;
     char *buf = (char *)malloc(2048);
-    if (!buf) return nullptr;
+    char *canon = (char *)malloc(2048);
+    DictEntry *entries = (DictEntry *)calloc(64, sizeof(DictEntry));
+    if (!buf || !canon || !entries) {
+        free(buf);
+        free(canon);
+        free(entries);
+        return nullptr;
+    }
     load_ctx_csv(buf, 2048);
+    int total = parse_dict_entries(buf, entries, 0, 64);
     int cnt = 0;
-    for (const char *p = buf; *p; p++) if (*p == ',') cnt++;
+    format_dict_canonical(entries, total, canon, 2048, &cnt);
 
     char out_path[128] = "";
     struct stat st{};
@@ -1509,14 +2235,24 @@ extern "C" cJSON *sticky_dict_export_json(const char **err_code)
         ensure_dir("/sdcard/muse");
         ensure_dir("/sdcard/muse/dict");
         snprintf(out_path, sizeof(out_path), "/sdcard/muse/dict/user_dict.csv");
-        FILE *fp = fopen(out_path, "w");
-        if (fp) { fputs(buf, fp); fclose(fp); }
+        char tmp_p[144];
+        snprintf(tmp_p, sizeof(tmp_p), "%s.tmp", out_path);
+        FILE *fp = fopen(tmp_p, "wb");
+        if (fp) {
+            size_t clen = strlen(canon);
+            bool ok = (clen == 0 || fwrite(canon, 1, clen, fp) == clen) && fflush_fsync_close(fp);
+            if (!ok || !atomic_replace_from_tmp(tmp_p, out_path)) {
+                unlink(tmp_p);
+            }
+        }
     }
     cJSON *res = cJSON_CreateObject();
     if (out_path[0]) cJSON_AddStringToObject(res, "path", out_path);
-    cJSON_AddStringToObject(res, "data", buf);
+    cJSON_AddStringToObject(res, "data", canon);
     cJSON_AddNumberToObject(res, "count", cnt);
     free(buf);
+    free(canon);
+    free(entries);
     return res;
 }
 
@@ -1558,35 +2294,27 @@ extern "C" bool sticky_dict_import_json(cJSON *params, int *out_count, const cha
     }
 
     char *final_csv = (char *)malloc(2048);
-    if (!final_csv) { free(incoming); if (err_code) *err_code = "out_of_memory"; return false; }
-    if (replace) {
-        snprintf(final_csv, 2048, "%s", incoming);
-    } else {
-        load_ctx_csv(final_csv, 2048);
-        size_t cur_len = strlen(final_csv);
-        if (cur_len > 0 && final_csv[cur_len - 1] != ';' && cur_len < 2045) {
-            final_csv[cur_len++] = ';';
-            final_csv[cur_len] = '\0';
-        }
-        size_t avail = (cur_len < 2047) ? (2047 - cur_len) : 0;
-        size_t in_len = strlen(incoming);
-        if (in_len > avail) {
-            size_t cut = avail;
-            while (cut > 0 && incoming[cut] != ';') cut--;
-            if (cut == 0 && cur_len > 0 && final_csv[cur_len - 1] == ';') {
-                final_csv[--cur_len] = '\0';
-            }
-            memcpy(final_csv + cur_len, incoming, cut);
-            final_csv[cur_len + cut] = '\0';
-        } else {
-            memcpy(final_csv + cur_len, incoming, in_len + 1);
-        }
+    DictEntry *entries = (DictEntry *)calloc(64, sizeof(DictEntry));
+    if (!final_csv || !entries) {
+        free(incoming);
+        free(final_csv);
+        free(entries);
+        if (err_code) *err_code = "out_of_memory";
+        return false;
     }
-    bool ok = save_ctx_csv(final_csv);
+    int total = 0;
+    if (!replace) {
+        load_ctx_csv(final_csv, 2048);
+        total = parse_dict_entries(final_csv, entries, 0, 64);
+    }
+    total = parse_dict_entries(incoming, entries, total, 64);
     int cnt = 0;
-    for (const char *p = final_csv; *p; p++) if (*p == ',') cnt++;
+    format_dict_canonical(entries, total, final_csv, 2048, &cnt);
+
+    bool ok = save_ctx_csv(final_csv);
     free(incoming);
     free(final_csv);
+    free(entries);
     if (out_count) *out_count = cnt;
     if (ok) muse_eink_taurus_reload_dict();
     return ok;
@@ -1600,14 +2328,35 @@ extern "C" bool sticky_dict_clear(void)
 }
 
 /* ---- 11. Backup Export / Import ---- */
+static bool is_valid_ha_entity_id(const char *e)
+{
+    if (!e || !e[0]) return false;
+    size_t dot_cnt = 0, dot_pos = 0, len = 0;
+    for (; e[len]; ++len) {
+        if (len >= 63) return false;
+        unsigned char c = (unsigned char)e[len];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+        if (!ok) return false;
+        if (c == '.') {
+            if (++dot_cnt > 1) return false;
+            dot_pos = len;
+        }
+    }
+    return dot_cnt == 1 && dot_pos > 0 && (dot_pos + 1) < len;
+}
+
 static bool copy_file_bounded(const char *src, const char *dst, size_t max_bytes, size_t *out_bytes)
 {
     FILE *in = fopen(src, "rb");
     if (!in) return false;
-    FILE *out = fopen(dst, "wb");
+    char tmp[256];
+    bool use_tmp = (snprintf(tmp, sizeof(tmp), "%s.tmp", dst) < (int)sizeof(tmp));
+    const char *wtarget = use_tmp ? tmp : dst;
+    FILE *out = fopen(wtarget, "wb");
     if (!out) { fclose(in); return false; }
     char *buf = (char *)malloc(4096);
-    if (!buf) { fclose(in); fclose(out); remove(dst); return false; }
+    if (!buf) { fclose(in); fclose(out); unlink(wtarget); return false; }
     size_t total = 0, rd = 0;
     bool ok = true;
     while ((rd = fread(buf, 1, 4096, in)) > 0) {
@@ -1620,26 +2369,44 @@ static bool copy_file_bounded(const char *src, const char *dst, size_t max_bytes
     if (ferror(in)) ok = false;
     free(buf);
     fclose(in);
-    if (fclose(out) != 0) ok = false;
-    if (!ok) remove(dst);
-    else if (out_bytes) *out_bytes = total;
-    return ok;
+    if (!fflush_fsync_close(out)) ok = false;
+    if (!ok) {
+        unlink(wtarget);
+        return false;
+    }
+    if (use_tmp && !atomic_replace_from_tmp(tmp, dst)) {
+        unlink(tmp);
+        return false;
+    }
+    if (out_bytes) *out_bytes = total;
+    return true;
 }
 
 static void prune_old_backup_bundles(const char *backup_root, int keep_max)
 {
     DIR *d = opendir(backup_root);
     if (!d) return;
-    char names[16][64];
+    char (*names)[64] = (char (*)[64])calloc(16, 64);
+    char *fp_buf = (char *)malloc(512);
+    if (!names || !fp_buf) {
+        closedir(d);
+        free(names);
+        free(fp_buf);
+        return;
+    }
     int cnt = 0;
     struct dirent *de = nullptr;
     while ((de = readdir(d)) != nullptr) {
         if (strncmp(de->d_name, "bundle_", 7) == 0 && cnt < 16) {
-            strlcpy(names[cnt++], de->d_name, sizeof(names[0]));
+            strlcpy(names[cnt++], de->d_name, 64);
         }
     }
     closedir(d);
-    if (cnt <= keep_max) return;
+    if (cnt <= keep_max) {
+        free(names);
+        free(fp_buf);
+        return;
+    }
     for (int i = 0; i < cnt - 1; i++) {
         for (int j = i + 1; j < cnt; j++) {
             if (strcmp(names[i], names[j]) > 0) {
@@ -1659,9 +2426,8 @@ static void prune_old_backup_bundles(const char *backup_root, int keep_max)
             struct dirent *ide = nullptr;
             while ((ide = readdir(id)) != nullptr) {
                 if (ide->d_name[0] == '.') continue;
-                char fp[464];
-                snprintf(fp, sizeof(fp), "%.191s/%.255s", sub, ide->d_name);
-                remove(fp);
+                snprintf(fp_buf, 512, "%.191s/%.255s", sub, ide->d_name);
+                remove(fp_buf);
             }
             closedir(id);
             rmdir(sub);
@@ -1670,6 +2436,8 @@ static void prune_old_backup_bundles(const char *backup_root, int keep_max)
         snprintf(sub, sizeof(sub), "%.159s/sensors.csv", bdir); remove(sub);
         rmdir(bdir);
     }
+    free(names);
+    free(fp_buf);
 }
 
 extern "C" cJSON *muse_eink_stocks_ls_json(cJSON *params, const char **err_code, const char **err_msg);
@@ -1701,26 +2469,20 @@ extern "C" cJSON *sticky_backup_export_json(const char **err_code)
         if (err_code) *err_code = "out_of_memory";
         return nullptr;
     }
-    char fw_ver[40] = "v2.9.103";
-#ifdef ESP_PLATFORM
-    const esp_app_desc_t *app_desc = esp_app_get_description();
-    if (app_desc && app_desc->version[0]) {
-        snprintf(fw_ver, sizeof(fw_ver), "v%s", app_desc->version);
-    }
-#endif
+    char fw_raw[32] = {};
+    char fw_ver[40] = {};
+    snprintf(fw_ver, sizeof(fw_ver), "v%s", muse_eink_util::app_version_clean(fw_raw, sizeof(fw_raw)));
     cJSON_AddStringToObject(bk, "fw", fw_ver);
     cJSON_AddNumberToObject(bk, "ts", (double)time(NULL));
     cJSON_AddItemToObject(bk, "settings", sticky_settings_get_json(nullptr));
     cJSON_AddItemToObject(bk, "quick_reply", sticky_quick_reply_get_json());
     char nick[64] = "Muse Sticky";
     {
-        nvs_handle_t nh = 0;
-        if (nvs_open("sticky_cfg", NVS_READONLY, &nh) == ESP_OK) {
+        if (muse_eink_util::ScopedNvsHandle nh("sticky_cfg", NVS_READONLY); nh) {
             size_t nlen = sizeof(nick);
             if (nvs_get_str(nh, "nickname", nick, &nlen) != ESP_OK || !nick[0]) {
                 strlcpy(nick, "Muse Sticky", sizeof(nick));
             }
-            nvs_close(nh);
         }
     }
     cJSON_AddStringToObject(bk, "nickname", nick);
@@ -1749,7 +2511,6 @@ extern "C" cJSON *sticky_backup_export_json(const char **err_code)
     if (hist_out) cJSON_AddItemToObject(bk, "history", hist_out);
     cJSON *imgs = sticky_files_list_json(kSdImgDir, 64, 0, nullptr);
     if (!imgs) imgs = sticky_files_list_json(kPushImgDir, 64, 0, nullptr);
-    if (!imgs) imgs = sticky_files_list_json("/storage", 64, 0, nullptr);
     cJSON *imgs_out = imgs ? imgs : cJSON_CreateArray();
     if (imgs_out) cJSON_AddItemToObject(bk, "images", imgs_out);
     cJSON *notes_ls = muse_eink_notes_ls_json();
@@ -1758,8 +2519,7 @@ extern "C" cJSON *sticky_backup_export_json(const char **err_code)
     if (stocks_ls) cJSON_AddItemToObject(bk, "stocks", stocks_ls);
     /* P2 #10: export non-secret HA slot bindings (no ha_token / ha_url) */
     {
-        nvs_handle_t hah = 0;
-        if (nvs_open("sticky_ha", NVS_READONLY, &hah) == ESP_OK) {
+        if (muse_eink_util::ScopedNvsHandle hah("sticky_ha", NVS_READONLY); hah) {
             cJSON *ha_slots = cJSON_CreateArray();
             if (ha_slots) {
                 for (int i = 0; i < 8; ++i) {
@@ -1782,21 +2542,23 @@ extern "C" cJSON *sticky_backup_export_json(const char **err_code)
                 if (cJSON_GetArraySize(ha_slots) > 0) cJSON_AddItemToObject(bk, "ha_slots", ha_slots);
                 else cJSON_Delete(ha_slots);
             }
-            nvs_close(hah);
         }
     }
 
     char *txt = cJSON_PrintUnformatted(bk);
     cJSON_Delete(bk);
     if (!txt) { if (err_code) *err_code = "out_of_memory"; return nullptr; }
-    FILE *fp = fopen(path, "w");
+    char tmp_path[224];
+    bool use_tmp = (snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path) < (int)sizeof(tmp_path));
+    const char *wtarget = use_tmp ? tmp_path : path;
+    FILE *fp = fopen(wtarget, "wb");
     if (!fp) { free(txt); if (err_code) *err_code = "unavailable"; return nullptr; }
     size_t len = strlen(txt);
-    size_t wr = fwrite(txt, 1, len, fp);
-    int cls = fclose(fp);
+    size_t wr = (len > 0) ? fwrite(txt, 1, len, fp) : 0;
+    bool ok = (wr == len) && fflush_fsync_close(fp);
     free(txt);
-    if (wr != len || cls != 0) {
-        remove(path);
+    if (!ok || (use_tmp && !atomic_replace_from_tmp(tmp_path, path))) {
+        unlink(wtarget);
         if (err_code) *err_code = "unavailable";
         return nullptr;
     }
@@ -1804,28 +2566,37 @@ extern "C" cJSON *sticky_backup_export_json(const char **err_code)
     int imgs_copied = 0;
     size_t img_bytes_total = 0;
     if (has_sd && img_dst_dir[0]) {
-        const char *img_src = (stat(kSdImgDir, &st) == 0) ? kSdImgDir : ((stat(kPushImgDir, &st) == 0) ? kPushImgDir : "/storage");
-        DIR *d = opendir(img_src);
-        if (d) {
-            struct dirent *de = nullptr;
-            while ((de = readdir(d)) != nullptr && imgs_copied < 64 && img_bytes_total < (32u * 1024u * 1024u)) {
-                if (de->d_name[0] == '.') continue;
-                const char *ext = strrchr(de->d_name, '.');
-                if (!ext) continue;
-                if (strcasecmp(ext, ".jpg") != 0 && strcasecmp(ext, ".jpeg") != 0 &&
-                    strcasecmp(ext, ".png") != 0 && strcasecmp(ext, ".bmp") != 0 &&
-                    strcasecmp(ext, ".g4") != 0) continue;
-                char src_f[512], dst_f[512];
-                snprintf(src_f, sizeof(src_f), "%.192s/%.255s", img_src, de->d_name);
-                snprintf(dst_f, sizeof(dst_f), "%.192s/%.255s", img_dst_dir, de->d_name);
-                size_t cb = 0;
-                if (copy_file_bounded(src_f, dst_f, 4u * 1024u * 1024u, &cb)) {
-                    imgs_copied++;
-                    img_bytes_total += cb;
+        sticky_flash_assets::ensureMounted();
+        char *src_f = (char *)malloc(512);
+        char *dst_f = (char *)malloc(512);
+        if (src_f && dst_f) {
+            const char *src_dirs[2] = {kPushImgDir, kSdImgDir};
+            for (int di = 0; di < 2 && imgs_copied < 64 && img_bytes_total < (32u * 1024u * 1024u); ++di) {
+                DIR *d = opendir(src_dirs[di]);
+                if (!d) continue;
+                struct dirent *de = nullptr;
+                while ((de = readdir(d)) != nullptr && imgs_copied < 64 && img_bytes_total < (32u * 1024u * 1024u)) {
+                    if (de->d_name[0] == '.') continue;
+                    const char *ext = strrchr(de->d_name, '.');
+                    if (!ext) continue;
+                    if (strcasecmp(ext, ".jpg") != 0 && strcasecmp(ext, ".jpeg") != 0 &&
+                        strcasecmp(ext, ".png") != 0 && strcasecmp(ext, ".bmp") != 0 &&
+                        strcasecmp(ext, ".g4") != 0) continue;
+                    snprintf(dst_f, 512, "%.192s/%.255s", img_dst_dir, de->d_name);
+                    struct stat st_dup{};
+                    if (stat(dst_f, &st_dup) == 0) continue; /* already exported */
+                    snprintf(src_f, 512, "%.192s/%.255s", src_dirs[di], de->d_name);
+                    size_t cb = 0;
+                    if (copy_file_bounded(src_f, dst_f, 4u * 1024u * 1024u, &cb)) {
+                        imgs_copied++;
+                        img_bytes_total += cb;
+                    }
                 }
+                closedir(d);
             }
-            closedir(d);
         }
+        free(src_f);
+        free(dst_f);
         char sen_dst[192];
         snprintf(sen_dst, sizeof(sen_dst), "%.159s/sensors.csv", bundle_dir);
         if (stat("/sdcard/muse/logs/sensors.csv", &st) == 0) {
@@ -1857,7 +2628,7 @@ extern "C" bool sticky_backup_import(const char *path, const char **err_code)
     if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); if (err_code) *err_code = "unavailable"; return false; }
     long sz = ftell(fp);
     if (sz <= 0 || sz > 262144 || fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); if (err_code) *err_code = "invalid_params"; return false; }
-    char *buf = (char *)heap_caps_malloc((size_t)sz + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    char *buf = (char *)muse_eink_util::psram_malloc((size_t)sz + 1);
     if (!buf) buf = (char *)malloc((size_t)sz + 1);
     if (!buf) { fclose(fp); if (err_code) *err_code = "out_of_memory"; return false; }
     size_t rd = fread(buf, 1, (size_t)sz, fp);
@@ -1872,11 +2643,9 @@ extern "C" bool sticky_backup_import(const char *path, const char **err_code)
 
     cJSON *nick_j = cJSON_GetObjectItem(bk, "nickname");
     if (cJSON_IsString(nick_j) && nick_j->valuestring && nick_j->valuestring[0] && strlen(nick_j->valuestring) < 64) {
-        nvs_handle_t nh = 0;
-        if (nvs_open("sticky_cfg", NVS_READWRITE, &nh) == ESP_OK) {
+        if (muse_eink_util::ScopedNvsHandle nh("sticky_cfg", NVS_READWRITE); nh) {
             nvs_set_str(nh, "nickname", nick_j->valuestring);
             nvs_commit(nh);
-            nvs_close(nh);
         }
     }
     cJSON *st_j = cJSON_GetObjectItem(bk, "settings");
@@ -1886,30 +2655,31 @@ extern "C" bool sticky_backup_import(const char *path, const char **err_code)
     cJSON *dict_j = cJSON_GetObjectItem(bk, "dict");
     if (cJSON_IsArray(dict_j)) {
         char *csv = (char *)malloc(2048);
-        if (csv) {
-            size_t pos = 0;
-            csv[0] = '\0';
+        DictEntry *entries = (DictEntry *)calloc(64, sizeof(DictEntry));
+        if (csv && entries) {
             int dn = cJSON_GetArraySize(dict_j);
-            for (int i = 0; i < dn; i++) {
+            int ecnt = 0;
+            for (int i = 0; i < dn && ecnt < 64; i++) {
                 cJSON *it = cJSON_GetArrayItem(dict_j, i);
                 if (!cJSON_IsObject(it)) continue;
                 cJSON *w = cJSON_GetObjectItem(it, "word");
                 cJSON *f = cJSON_GetObjectItem(it, "freq");
                 if (cJSON_IsString(w) && w->valuestring && w->valuestring[0]) {
-                    int freq = cJSON_IsNumber(f) ? f->valueint : 1;
-                    size_t prev_pos = pos;
-                    int added = snprintf(csv + pos, 2048 - pos, "%s%s,%d", pos ? ";" : "", w->valuestring, freq);
-                    if (added > 0 && pos + (size_t)added < 2048) {
-                        pos += (size_t)added;
-                    } else {
-                        csv[prev_pos] = '\0';
-                        break;
+                    char wclean[16] = {};
+                    if (sanitize_dict_word(w->valuestring, wclean, sizeof(wclean))) {
+                        int freq = cJSON_IsNumber(f) && f->valueint > 0 ? f->valueint : 1;
+                        if (freq > 65000) freq = 65000;
+                        strlcpy(entries[ecnt].word, wclean, sizeof(entries[ecnt].word));
+                        entries[ecnt].freq = freq;
+                        ecnt++;
                     }
                 }
             }
+            format_dict_canonical(entries, ecnt, csv, 2048, nullptr);
             if (save_ctx_csv(csv)) muse_eink_taurus_reload_dict();
-            free(csv);
         }
+        free(csv);
+        free(entries);
     }
     cJSON *hist_j = cJSON_GetObjectItem(bk, "history");
     if (cJSON_IsArray(hist_j)) {
@@ -2014,8 +2784,7 @@ extern "C" bool sticky_backup_import(const char *path, const char **err_code)
     }
     cJSON *ha_slots_j = cJSON_GetObjectItem(bk, "ha_slots");
     if (cJSON_IsArray(ha_slots_j)) {
-        nvs_handle_t hah = 0;
-        if (nvs_open("sticky_ha", NVS_READWRITE, &hah) == ESP_OK) {
+        if (muse_eink_util::ScopedNvsHandle hah("sticky_ha", NVS_READWRITE); hah) {
             int nh = cJSON_GetArraySize(ha_slots_j);
             for (int i = 0; i < nh; ++i) {
                 cJSON *row = cJSON_GetArrayItem(ha_slots_j, i);
@@ -2027,11 +2796,16 @@ extern "C" bool sticky_backup_import(const char *path, const char **err_code)
                 char ek[12], lk[12];
                 snprintf(ek, sizeof(ek), "e%d", idx_j->valueint);
                 snprintf(lk, sizeof(lk), "l%d", idx_j->valueint);
-                if (cJSON_IsString(ev_j) && ev_j->valuestring) nvs_set_str(hah, ek, ev_j->valuestring);
-                if (cJSON_IsString(lv_j) && lv_j->valuestring) nvs_set_str(hah, lk, lv_j->valuestring);
+                if (cJSON_IsString(ev_j) && ev_j->valuestring && is_valid_ha_entity_id(ev_j->valuestring)) {
+                    nvs_set_str(hah, ek, ev_j->valuestring);
+                }
+                if (cJSON_IsString(lv_j) && lv_j->valuestring && lv_j->valuestring[0]) {
+                    char clean_lbl[24] = {};
+                    sticky_sanitize_utf8(lv_j->valuestring, clean_lbl, sizeof(clean_lbl));
+                    if (clean_lbl[0]) nvs_set_str(hah, lk, clean_lbl);
+                }
             }
             nvs_commit(hah);
-            nvs_close(hah);
         }
     }
     cJSON_Delete(bk);
@@ -2042,40 +2816,71 @@ extern "C" bool sticky_backup_import(const char *path, const char **err_code)
         *slash = '\0';
         char img_src_dir[208];
         snprintf(img_src_dir, sizeof(img_src_dir), "%.191s/images", parent);
-        struct stat st_sd{};
-        if (stat(img_src_dir, &st_sd) == 0 && S_ISDIR(st_sd.st_mode)) {
-            bool has_sd = (stat("/sdcard", &st_sd) == 0);
-            const char *dst_img_dir = has_sd ? kSdImgDir : kPushImgDir;
+        struct stat st_img_dir{};
+        struct stat st_sd_root{};
+        if (stat(img_src_dir, &st_img_dir) == 0 && S_ISDIR(st_img_dir.st_mode)) {
+            bool has_sd = (stat("/sdcard", &st_sd_root) == 0);
             if (has_sd) {
                 ensure_dir("/sdcard/muse");
-                ensure_dir("/sdcard/muse/images");
+                ensure_dir(kSdImgDir);
             }
+            sticky_flash_assets::ensureDirs();
+            ensure_dir(kPushImgDir);
             DIR *d = opendir(img_src_dir);
-            if (d) {
+            char *src_f = (char *)malloc(512);
+            char *dst_f = (char *)malloc(512);
+            if (d && src_f && dst_f) {
                 struct dirent *de = nullptr;
                 int restored = 0;
                 while ((de = readdir(d)) != nullptr && restored < 64) {
-                    if (de->d_name[0] == '.') continue;
-                    char src_f[512], dst_f[512];
-                    snprintf(src_f, sizeof(src_f), "%.207s/%.255s", img_src_dir, de->d_name);
-                    snprintf(dst_f, sizeof(dst_f), "%.192s/%.255s", dst_img_dir, de->d_name);
+                    if (de->d_name[0] == '.' || strchr(de->d_name, '/') != nullptr || strstr(de->d_name, "..") != nullptr) {
+                        continue;
+                    }
+                    snprintf(src_f, 512, "%.207s/%.255s", img_src_dir, de->d_name);
+                    const char *ext = strrchr(de->d_name, '.');
+                    bool is_g4 = (ext && strcasecmp(ext, ".g4") == 0);
+                    bool ok_copy = false;
                     size_t cb = 0;
-                    if (copy_file_bounded(src_f, dst_f, 4u * 1024u * 1024u, &cb)) restored++;
+                    if (is_g4) {
+                        /* Restore .g4 push images to /storage/push_img so history image_path stays valid */
+                        snprintf(dst_f, 512, "%.192s/%.255s", kPushImgDir, de->d_name);
+                        if (copy_file_bounded(src_f, dst_f, 4u * 1024u * 1024u, &cb)) ok_copy = true;
+                        if (has_sd) {
+                            snprintf(dst_f, 512, "%.192s/%.255s", kSdImgDir, de->d_name);
+                            copy_file_bounded(src_f, dst_f, 4u * 1024u * 1024u, &cb);
+                        }
+                    } else {
+                        const char *dst_img_dir = has_sd ? kSdImgDir : kPushImgDir;
+                        snprintf(dst_f, 512, "%.192s/%.255s", dst_img_dir, de->d_name);
+                        if (copy_file_bounded(src_f, dst_f, 4u * 1024u * 1024u, &cb)) ok_copy = true;
+                    }
+                    if (ok_copy) restored++;
                 }
-                closedir(d);
             }
+            if (d) closedir(d);
+            free(src_f);
+            free(dst_f);
         }
         char sen_src[208];
         snprintf(sen_src, sizeof(sen_src), "%.191s/sensors.csv", parent);
-        if (stat(sen_src, &st_sd) == 0 && stat("/sdcard", &st_sd) == 0) {
+        struct stat st_sen{};
+        if (stat(sen_src, &st_sen) == 0 && stat("/sdcard", &st_sd_root) == 0) {
             ensure_dir("/sdcard/muse");
             ensure_dir("/sdcard/muse/logs");
             struct stat st_cur{};
-            if (stat("/sdcard/muse/logs/sensors.csv", &st_cur) != 0 || st_cur.st_size < st_sd.st_size) {
+            if (stat("/sdcard/muse/logs/sensors.csv", &st_cur) != 0 || st_cur.st_size < st_sen.st_size) {
                 size_t sb = 0;
                 copy_file_bounded(sen_src, "/sdcard/muse/logs/sensors.csv", 2u * 1024u * 1024u, &sb);
+#ifdef ESP_PLATFORM
+                muse_eink_util::ensure_mutex(s_sen_mtx, s_sen_init_mux);
+                if (s_sen_mtx && xSemaphoreTake(s_sen_mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+                    s_sen_preloaded = false;
+                    sensors_preload_from_sd_locked();
+                    xSemaphoreGive(s_sen_mtx);
+                }
+#else
                 s_sen_preloaded = false;
-                sensors_preload_from_sd();
+#endif
             }
         }
     }
@@ -2136,14 +2941,16 @@ extern "C" cJSON *sticky_device_selftest_json(void)
     muse_power_t pw = muse_state_power();
     cJSON_AddBoolToObject(o, "wifi", wifi_ok);
     cJSON_AddBoolToObject(o, "server", wifi_ok);
-    cJSON_AddBoolToObject(o, "mic", true);
-    cJSON_AddBoolToObject(o, "touch", true);
-    cJSON_AddBoolToObject(o, "sensors", true);
-    cJSON_AddBoolToObject(o, "display", true);
+    /* P1-31: avoid reporting hardcoded true for unprobed peripherals */
+    cJSON_AddNullToObject(o, "mic");
+    cJSON_AddNullToObject(o, "touch");
+    cJSON_AddBoolToObject(o, "sensors", s_sen_count > 0);
+    cJSON_AddNullToObject(o, "display");
     cJSON_AddBoolToObject(o, "sd", st.sd_present);
     cJSON_AddBoolToObject(o, "littlefs", st.littlefs_mounted);
     cJSON_AddBoolToObject(o, "battery", pw.battery_pct >= 0);
-    cJSON_AddBoolToObject(o, "buzzer", true);
+    cJSON_AddNullToObject(o, "buzzer");
+    cJSON_AddBoolToObject(o, "probes_verified", false);
 #endif
     return o;
 }

@@ -72,6 +72,12 @@ void muse_input_power_init(void);
 bool muse_input_cpu_pd(void);
 /* The display is stopped and the CPU may drop to the crystal and light-sleep (on battery, dark, resting). */
 bool muse_input_cpu_low(void);
+#if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
+/* Single-owner PM/DFS tier control on reTerminal Sticky:
+ * 0=Battery-Eco (40-160MHz, light sleep when cpu_low), 1=Battery-Active (40-160MHz, awake),
+ * 2=USB-CoolIdle (80-240MHz, awake), 3=USB-Burst240 (locked 240MHz, awake). */
+void muse_input_set_pm_tier(int tier);
+#endif
 
 /* PTT events are posted to `queue` (items are muse_input_event_t). */
 esp_err_t muse_input_start(QueueHandle_t queue);

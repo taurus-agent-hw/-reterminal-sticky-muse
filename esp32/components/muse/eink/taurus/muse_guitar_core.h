@@ -37,6 +37,7 @@ inline uint32_t compensateBuzzerFreq(float freqHz) {
 }
 
 inline float midiToFreq(int midi, float a4RefHz = 440.0f) {
+    if (!std::isfinite(a4RefHz) || a4RefHz <= 1.0f) a4RefHz = 440.0f;
     return a4RefHz * powf(2.0f, static_cast<float>(midi - 69) / 12.0f);
 }
 
@@ -58,8 +59,9 @@ inline void midiNoteName(int midi, char* out, size_t outSz) {
 }
 
 inline float centsFromTarget(float freqHz, int targetMidi, float a4RefHz = 440.0f) {
-    if (freqHz <= 1.0f) return 0.0f;
+    if (!std::isfinite(freqHz) || freqHz <= 1.0f) return 0.0f;
     const float targetHz = midiToFreq(targetMidi, a4RefHz);
+    if (!std::isfinite(targetHz) || targetHz <= 1.0f) return 0.0f;
     return 1200.0f * log2f(freqHz / targetHz);
 }
 
@@ -181,7 +183,9 @@ struct PitchResult {
 inline PitchResult detectPitchYin(const int16_t* pcm, int nSamples, float sampleRate = 16000.0f,
                                   float a4RefHz = 440.0f, float threshold = 0.16f) {
     PitchResult res{};
-    if (!pcm || nSamples < 512) return res;
+    if (!pcm || nSamples < 512 || !std::isfinite(sampleRate) || sampleRate < 4000.0f) return res;
+    if (!std::isfinite(a4RefHz) || a4RefHz <= 1.0f) a4RefHz = 440.0f;
+    const float effThresh = std::isfinite(threshold) ? std::clamp(threshold, 0.05f, 0.35f) : 0.16f;
     const int tauMin = std::max(8, static_cast<int>(sampleRate / 1000.0f));  // ~1000 Hz
     const int tauMax = std::min(nSamples / 2, static_cast<int>(sampleRate / 62.0f));  // ~62 Hz (covers Drop D D2=73.4 Hz)
     if (tauMax <= tauMin + 2) return res;
@@ -197,7 +201,7 @@ inline PitchResult detectPitchYin(const int16_t* pcm, int nSamples, float sample
 
     static constexpr int kMaxTau = 320;
     const int effMax = std::min(tauMax, kMaxTau - 1);
-    float cmndf[kMaxTau] = {};
+    static float cmndf[kMaxTau]; /* P0-11: move 1,280 B off 4-6 KB task stack (caller: tuner_mic_task only) */
     cmndf[0] = 1.0f;
     float runningSum = 0.0f;
 
@@ -213,27 +217,46 @@ inline PitchResult detectPitchYin(const int16_t* pcm, int nSamples, float sample
     }
 
     int bestTau = -1;
+    int globalTau = -1;
+    float globalMin = 1.0f;
     for (int tau = tauMin; tau < effMax; ++tau) {
-        if (cmndf[tau] < threshold) {
+        if (cmndf[tau] < globalMin) {
+            globalMin = cmndf[tau];
+            globalTau = tau;
+        }
+        if (bestTau < 0 && cmndf[tau] < effThresh) {
             while (tau + 1 < effMax && cmndf[tau + 1] < cmndf[tau]) ++tau;
             bestTau = tau;
             break;
         }
     }
-    if (bestTau < 0) return res;
+    // Global minimum fallback for quiet/rich low strings (E2/D2) where fundamental slightly exceeds threshold
+    if (bestTau < 0) {
+        if (globalTau >= tauMin && globalMin < 0.24f) {
+            bestTau = globalTau;
+        } else {
+            return res;
+        }
+    }
 
-    // Parabolic interpolation for sub-sample precision
+    // Parabolic interpolation with safe shift clamping to prevent flat-trough spikes
     float betterTau = static_cast<float>(bestTau);
     if (bestTau > 1 && bestTau < effMax - 1) {
         const float s0 = cmndf[bestTau - 1];
         const float s1 = cmndf[bestTau];
         const float s2 = cmndf[bestTau + 1];
         const float denom = 2.0f * (2.0f * s1 - s2 - s0);
-        if (fabsf(denom) > 1e-6f) betterTau += (s2 - s0) / denom;
+        if (fabsf(denom) > 1e-6f) {
+            const float delta = std::clamp((s2 - s0) / denom, -0.5f, 0.5f);
+            betterTau += delta;
+        }
     }
+    if (!std::isfinite(betterTau) || betterTau < static_cast<float>(tauMin) * 0.5f) return res;
     res.freqHz = sampleRate / betterTau;
+    if (!std::isfinite(res.freqHz) || res.freqHz <= 1.0f) return res;
     res.confidence = std::max(0.0f, std::min(1.0f, 1.0f - cmndf[bestTau]));
     const float midiF = 69.0f + 12.0f * log2f(res.freqHz / a4RefHz);
+    if (!std::isfinite(midiF)) return res;
     res.midiNote = static_cast<int>(lroundf(midiF));
     res.cents = (midiF - static_cast<float>(res.midiNote)) * 100.0f;
     res.valid = true;

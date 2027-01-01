@@ -27,5 +27,6 @@ UI's. CJK comes from the LVGL UI's own `../../fonts/muse_font_cjk_16.c`.
 | `montserrat.ttf` | Montserrat Medium (The Montserrat Project Authors): ASCII, accented Latin, Cyrillic | SIL Open Font License 1.1 |
 | `unscii.ttf` | unscii-8 (Viznut): ASCII and Latin-1, drawn at 8 and 16 px | Public domain |
 | `symbols.ttf` | Font Awesome 5 Free (Fonticons, Inc.): LVGL's `LV_SYMBOL_*` glyphs | SIL Open Font License 1.1 (icons CC BY 4.0) |
+| `sticky_cjk.otf` | Noto Sans TC Regular (Google / Adobe, 10,258-glyph TC+Latin subset) | SIL Open Font License 1.1 |
 
 Each file is an unaltered subset of its font.

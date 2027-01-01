@@ -33,6 +33,7 @@ components/muse/avatar/
 
 # Local debug artifacts (not tracked).
 *.log
+*.orig
 logs.logs
 
 # ESP-IDF Installation Manager config — machine-specific install paths.

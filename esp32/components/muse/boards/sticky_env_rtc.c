@@ -12,6 +12,7 @@
 #include "esp_log.h"
 #include "esp_rom_sys.h"
 #include "esp_sleep.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "nvs.h"
 #include "freertos/FreeRTOS.h"
@@ -19,6 +20,8 @@
 #include "freertos/task.h"
 
 static const char *TAG = "sticky.env_rtc";
+
+extern int sticky_settings_wakeup_interval_min(void) __attribute__((weak));
 
 #define PIN_SENSOR_SDA GPIO_NUM_1
 #define PIN_SENSOR_SCL GPIO_NUM_0
@@ -77,7 +80,7 @@ static void ensure_i2c_lock(void)
 bool sticky_sensor_bus_lock(uint32_t timeout_ms)
 {
     ensure_i2c_lock();
-    if (!s_i2c_lock) return true;
+    if (!s_i2c_lock) return false;
     return xSemaphoreTake(s_i2c_lock, pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
 }
 
@@ -132,14 +135,16 @@ static uint8_t sht40_crc8(const uint8_t *data, size_t len)
     return crc;
 }
 
+void sticky_sd_prepare_sleep(void) __attribute__((weak));
+
 void sticky_release_sleep_holds(void)
 {
     gpio_deep_sleep_hold_dis();
     static const gpio_num_t kHoldPins[] = {
-        GPIO_NUM_4,  GPIO_NUM_5,  GPIO_NUM_6,  GPIO_NUM_8,  GPIO_NUM_9,  GPIO_NUM_10,
-        GPIO_NUM_11, GPIO_NUM_12, GPIO_NUM_13, GPIO_NUM_14, GPIO_NUM_15,
-        GPIO_NUM_16, GPIO_NUM_17, GPIO_NUM_19, GPIO_NUM_20, GPIO_NUM_21,
-        GPIO_NUM_38, GPIO_NUM_39, GPIO_NUM_41, GPIO_NUM_42, GPIO_NUM_45,
+        GPIO_NUM_2,  GPIO_NUM_3,  GPIO_NUM_4,  GPIO_NUM_5,  GPIO_NUM_6,  GPIO_NUM_8,
+        GPIO_NUM_9,  GPIO_NUM_10, GPIO_NUM_11, GPIO_NUM_12, GPIO_NUM_13, GPIO_NUM_14,
+        GPIO_NUM_15, GPIO_NUM_16, GPIO_NUM_17, GPIO_NUM_18, GPIO_NUM_19, GPIO_NUM_20,
+        GPIO_NUM_21, GPIO_NUM_38, GPIO_NUM_39, GPIO_NUM_41, GPIO_NUM_42, GPIO_NUM_45,
         GPIO_NUM_46, GPIO_NUM_47, GPIO_NUM_48,
     };
     for (size_t i = 0; i < sizeof(kHoldPins) / sizeof(kHoldPins[0]); i++) {
@@ -388,7 +393,11 @@ void sticky_ds_clock_save_snap(const sticky_clock_snap_t *snap, uint16_t ticks_s
 
 void sticky_ds_weather_set(const char *summary)
 {
-    s_ds_rtc.magic = DS_CLOCK_MAGIC;
+    if (s_ds_rtc.magic != DS_CLOCK_MAGIC) {
+        s_ds_rtc.offset_min = 480;
+        s_ds_rtc.is_24h = 1;
+        s_ds_rtc.magic = DS_CLOCK_MAGIC;
+    }
     nvs_handle_t nh = 0;
     if (summary && summary[0]) {
         s_ds_rtc.wx_valid = 1;
@@ -423,7 +432,11 @@ bool sticky_ds_weather_get(char *out, size_t cap)
         size_t len = sizeof(s_ds_rtc.wx_summary);
         if (nvs_get_str(nh, "summary", s_ds_rtc.wx_summary, &len) == ESP_OK && s_ds_rtc.wx_summary[0]) {
             nvs_close(nh);
-            s_ds_rtc.magic = DS_CLOCK_MAGIC;
+            if (s_ds_rtc.magic != DS_CLOCK_MAGIC) {
+                s_ds_rtc.offset_min = 480;
+                s_ds_rtc.is_24h = 1;
+                s_ds_rtc.magic = DS_CLOCK_MAGIC;
+            }
             s_ds_rtc.wx_valid = 1;
             strlcpy(out, s_ds_rtc.wx_summary, cap);
             return true;
@@ -460,10 +473,23 @@ static void wait_buttons_released(void)
     }
 }
 
-void sticky_enter_deep_sleep_clock(int16_t offset_min, bool is_24h, bool pause_charge,
-                                   const sticky_clock_snap_t *snap, uint16_t ticks_since_clean,
-                                   int current_sec)
+bool sticky_enter_deep_sleep_clock_ex(int16_t offset_min, bool is_24h, bool pause_charge,
+                                      const sticky_clock_snap_t *snap, uint16_t ticks_since_clean,
+                                      int current_sec, int force_sleep_sec)
 {
+    /* Abort immediately if USB VBUS is present so we never deep-sleep while plugged in. */
+    const gpio_config_t usb_in = {
+        .pin_bit_mask = 1ULL << PIN_USB_DET,
+        .mode = GPIO_MODE_INPUT,
+    };
+    gpio_config(&usb_in);
+    if (gpio_get_level(PIN_USB_DET) != 0) {
+        s_ds_rtc.active = 0;
+        s_ds_rtc.hold_image = 0;
+        ESP_LOGI(TAG, "Deep sleep aborted: USB VBUS detected before entry");
+        return false;
+    }
+
     s_ds_rtc.magic = DS_CLOCK_MAGIC;
     s_ds_rtc.active = 1;
     s_ds_rtc.offset_min = offset_min;
@@ -472,22 +498,52 @@ void sticky_enter_deep_sleep_clock(int16_t offset_min, bool is_24h, bool pause_c
     if (snap) s_ds_rtc.prev = *snap;
 
     int cs = (current_sec >= 0 && current_sec < 60) ? current_sec : 0;
-    int sec_to_next = 300;
-    if (snap && snap->valid) {
+    const bool per_min = (sticky_get_ds_clock_cadence() == 1);
+    int sec_to_next = per_min ? 60 : 3600;
+    if (force_sleep_sec > 0) {
+        sec_to_next = force_sleep_sec;
+        if (sec_to_next < 15) sec_to_next = 15;
+        if (sec_to_next > 3600) sec_to_next = 3600;
+    } else if (snap && snap->valid) {
+        /* At night (23:00-06:59), always wake once per hour on HH:00:02 (Roman numeral only, zero Wi-Fi).
+         * During daytime (07:00-22:59), align to wall-clock 00/15/30/45 when push-wake is enabled,
+         * or every minute in per-minute mode. */
         bool late_night = (snap->hour >= 23) || (snap->hour < 7);
-        int interval_min = late_night ? 15 : ((sticky_get_ds_clock_cadence() == 1) ? 1 : 5);
+        bool tick_per_min = per_min && !late_night;
+        int interval_min = tick_per_min ? 1 : 60;
+        if (!late_night && !tick_per_min && sticky_get_ds_sync_mode() == 1 && sticky_settings_wakeup_interval_min) {
+            int wk = sticky_settings_wakeup_interval_min();
+            if (wk == 15 || wk == 30 || wk == 60) {
+                interval_min = wk;
+            }
+        }
         int min_to_next = interval_min - (snap->min % interval_min);
-        sec_to_next = min_to_next * 60 - cs;
-        if (sec_to_next < 15) sec_to_next += interval_min * 60;
-        if (sec_to_next > 900) sec_to_next = 900;
+        /* Add +2s cushion for wall-clock slot alignment so RC wake jitter lands past :00/:15/:30/:45. */
+        sec_to_next = min_to_next * 60 - cs + (tick_per_min ? 0 : 2);
+        if (sec_to_next < 15) {
+            /* On an early RC wake near a slot boundary (e.g. HH:59:50), wait 15s to cross cleanly
+             * instead of jumping a whole slot/hour ahead. */
+            sec_to_next = tick_per_min ? (sec_to_next + interval_min * 60) : 15;
+        }
+        if (sec_to_next > 3600) sec_to_next = 3600;
     } else {
-        sec_to_next = 300 - cs;
-        if (sec_to_next < 15) sec_to_next = 300;
+        sec_to_next = (per_min ? 300 : 3600) - cs;
+        if (sec_to_next < 15) sec_to_next = per_min ? 300 : 3600;
     }
     uint64_t timer_us = (uint64_t)sec_to_next * 1000000ULL;
 
     ESP_LOGI(TAG, "Entering Hybrid Deep-Sleep Clock (wake in %d s or side button)", sec_to_next);
     wait_buttons_released();
+
+    /* Re-check USB after waiting for button release before unmounting SD / latching rails. */
+    if (gpio_get_level(PIN_USB_DET) != 0) {
+        s_ds_rtc.active = 0;
+        s_ds_rtc.hold_image = 0;
+        ESP_LOGI(TAG, "Deep sleep aborted: USB VBUS detected after button release");
+        return false;
+    }
+
+    if (sticky_sd_prepare_sleep) sticky_sd_prepare_sleep();
 
     /* Latch main power rails (exact Taurus Sticky verified sequence) */
     gpio_set_direction(PIN_PWR_HOLD, GPIO_MODE_OUTPUT);
@@ -502,8 +558,13 @@ void sticky_enter_deep_sleep_clock(int16_t offset_min, bool is_24h, bool pause_c
     gpio_set_level(PIN_CHG_EN, pause_charge ? 1 : 0);
     gpio_hold_en(PIN_CHG_EN);
 
+    /* Drive non-RTC power rails, GT911 RST (GPIO41) and piezo buzzer (GPIO48)
+     * strictly LOW with pad hold during deep sleep. GPIO41/48 are NOT RTC GPIOs on
+     * ESP32-S3, so putting them in kIsoPins caused gpio_reset_pin() to leave them
+     * floating High-Z (causing buzzer hum/leakage and back-powering). */
     static const gpio_num_t kOffRails[] = {
         PIN_EP_PWR_EN, PIN_EPD_RST, PIN_SD_PWR, PIN_TOUCH_EN, PIN_PDM_EN,
+        GPIO_NUM_41, GPIO_NUM_48,
     };
     for (size_t i = 0; i < sizeof(kOffRails) / sizeof(kOffRails[0]); i++) {
         gpio_reset_pin(kOffRails[i]);
@@ -513,11 +574,11 @@ void sticky_enter_deep_sleep_clock(int16_t offset_min, bool is_24h, bool pause_c
     }
     gpio_deep_sleep_hold_en();
 
-    /* Isolate SPI / EPD / Touch / PDM / Buzzer pins to minimize sleep current */
+    /* Isolate RTC-capable Touch I2C / SPI / EPD (incl. BUSY GPIO18) / PDM pins to minimize sleep current */
     static const gpio_num_t kIsoPins[] = {
-        GPIO_NUM_8,  GPIO_NUM_11, GPIO_NUM_12, GPIO_NUM_13, GPIO_NUM_14,
-        GPIO_NUM_15, GPIO_NUM_16, GPIO_NUM_19, GPIO_NUM_20, GPIO_NUM_21,
-        GPIO_NUM_41, GPIO_NUM_48,
+        GPIO_NUM_2,  GPIO_NUM_3,  GPIO_NUM_8,  GPIO_NUM_11, GPIO_NUM_12, GPIO_NUM_13,
+        GPIO_NUM_14, GPIO_NUM_15, GPIO_NUM_16, GPIO_NUM_18, GPIO_NUM_19, GPIO_NUM_20,
+        GPIO_NUM_21,
     };
     for (size_t i = 0; i < sizeof(kIsoPins) / sizeof(kIsoPins[0]); i++) {
         gpio_reset_pin(kIsoPins[i]);
@@ -539,16 +600,29 @@ void sticky_enter_deep_sleep_clock(int16_t offset_min, bool is_24h, bool pause_c
 
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
     esp_sleep_enable_ext1_wakeup(wake_mask, ESP_EXT1_WAKEUP_ANY_LOW);
-    /* Arm EXT0 HIGH wakeup on PIN_USB_DET (GPIO9) so plugging in USB wakes immediately */
+    /* Arm EXT0 HIGH wakeup on PIN_USB_DET (GPIO9) so plugging in USB wakes immediately.
+     * If USB appeared during rail isolation, release holds and restart into full Muse. */
     rtc_gpio_init(PIN_USB_DET);
     rtc_gpio_set_direction(PIN_USB_DET, RTC_GPIO_MODE_INPUT_ONLY);
     rtc_gpio_pulldown_dis(PIN_USB_DET);
     rtc_gpio_pullup_dis(PIN_USB_DET);
-    if (rtc_gpio_get_level(PIN_USB_DET) == 0) {
-        esp_sleep_enable_ext0_wakeup(PIN_USB_DET, 1);
+    if (rtc_gpio_get_level(PIN_USB_DET) != 0) {
+        s_ds_rtc.active = 0;
+        s_ds_rtc.hold_image = 0;
+        sticky_release_sleep_holds();
+        esp_restart();
     }
+    esp_sleep_enable_ext0_wakeup(PIN_USB_DET, 1);
     esp_sleep_enable_timer_wakeup(timer_us);
     esp_deep_sleep_start();
+    return true;
+}
+
+void sticky_enter_deep_sleep_clock(int16_t offset_min, bool is_24h, bool pause_charge,
+                                   const sticky_clock_snap_t *snap, uint16_t ticks_since_clean,
+                                   int current_sec)
+{
+    (void)sticky_enter_deep_sleep_clock_ex(offset_min, is_24h, pause_charge, snap, ticks_since_clean, current_sec, 0);
 }
 
 
@@ -558,9 +632,10 @@ static uint8_t s_ds_mode_val = 0;
 uint8_t sticky_get_ds_mode(void)
 {
     if (!s_ds_mode_loaded) {
-        s_ds_mode_loaded = true;
         nvs_handle_t h = 0;
-        if (nvs_open("sticky_cfg", NVS_READONLY, &h) == ESP_OK) {
+        esp_err_t err = nvs_open("sticky_cfg", NVS_READONLY, &h);
+        if (err != ESP_ERR_NVS_NOT_INITIALIZED) s_ds_mode_loaded = true;
+        if (err == ESP_OK) {
             uint8_t v = 0;
             if (nvs_get_u8(h, "ds_mode", &v) == ESP_OK && v <= 2) {
                 s_ds_mode_val = v;
@@ -595,8 +670,8 @@ const char *sticky_ds_mode_label(uint8_t mode)
 {
     switch (mode) {
     case 1: return "僅淺睡(不斷線)";
-    case 2: return "積極深睡(10分)";
-    default: return "混合(日淺/夜深)";
+    case 2: return "積極(3分後深眠)";
+    default: return "混合(23-07深眠)";
     }
 }
 
@@ -606,9 +681,10 @@ static uint8_t s_ds_cad_val = 0;
 uint8_t sticky_get_ds_clock_cadence(void)
 {
     if (!s_ds_cad_loaded) {
-        s_ds_cad_loaded = true;
         nvs_handle_t h = 0;
-        if (nvs_open("sticky_cfg", NVS_READONLY, &h) == ESP_OK) {
+        esp_err_t err = nvs_open("sticky_cfg", NVS_READONLY, &h);
+        if (err != ESP_ERR_NVS_NOT_INITIALIZED) s_ds_cad_loaded = true;
+        if (err == ESP_OK) {
             uint8_t v = 0;
             if (nvs_get_u8(h, "ds_cadence", &v) == ESP_OK && v <= 1) s_ds_cad_val = v;
             nvs_close(h);
@@ -639,7 +715,7 @@ uint8_t sticky_cycle_ds_clock_cadence(void)
 
 const char *sticky_ds_clock_cadence_label(uint8_t cadence)
 {
-    return (cadence == 1) ? "白天每分(桌面時鐘)" : "每小時(極致省電)";
+    return (cadence == 1) ? "白天每分" : "每小時(省電)";
 }
 
 static bool s_ds_sync_loaded = false;
@@ -648,9 +724,10 @@ static uint8_t s_ds_sync_val = 0;
 uint8_t sticky_get_ds_sync_mode(void)
 {
     if (!s_ds_sync_loaded) {
-        s_ds_sync_loaded = true;
         nvs_handle_t h = 0;
-        if (nvs_open("sticky_cfg", NVS_READONLY, &h) == ESP_OK) {
+        esp_err_t err = nvs_open("sticky_cfg", NVS_READONLY, &h);
+        if (err != ESP_ERR_NVS_NOT_INITIALIZED) s_ds_sync_loaded = true;
+        if (err == ESP_OK) {
             uint8_t v = 0;
             if (nvs_get_u8(h, "ds_sync_mode", &v) == ESP_OK && v <= 1) s_ds_sync_val = v;
             nvs_close(h);
@@ -681,7 +758,7 @@ uint8_t sticky_cycle_ds_sync_mode(void)
 
 const char *sticky_ds_sync_mode_label(uint8_t mode)
 {
-    return (mode == 1) ? "完整開機(舊模式)" : "靜默聯網(無觸控)";
+    return (mode == 1) ? "定時收推播" : "關閉(最省電)";
 }
 
 static bool s_usb_t_off_loaded = false;
@@ -690,9 +767,10 @@ static int16_t s_usb_t_off_x10 = 20;
 float sticky_get_usb_temp_offset_c(void)
 {
     if (!s_usb_t_off_loaded) {
-        s_usb_t_off_loaded = true;
         nvs_handle_t h = 0;
-        if (nvs_open("sticky_cfg", NVS_READONLY, &h) == ESP_OK) {
+        esp_err_t err = nvs_open("sticky_cfg", NVS_READONLY, &h);
+        if (err != ESP_ERR_NVS_NOT_INITIALIZED) s_usb_t_off_loaded = true;
+        if (err == ESP_OK) {
             int16_t v = 20;
             if (nvs_get_i16(h, "usb_t_off_x10", &v) == ESP_OK && v >= 0 && v <= 50) {
                 s_usb_t_off_x10 = v;
@@ -728,9 +806,10 @@ static uint8_t s_ds_style_val = 0;
 uint8_t sticky_get_ds_style(void)
 {
     if (!s_ds_style_loaded) {
-        s_ds_style_loaded = true;
         nvs_handle_t h = 0;
-        if (nvs_open("sticky_cfg", NVS_READONLY, &h) == ESP_OK) {
+        esp_err_t err = nvs_open("sticky_cfg", NVS_READONLY, &h);
+        if (err != ESP_ERR_NVS_NOT_INITIALIZED) s_ds_style_loaded = true;
+        if (err == ESP_OK) {
             uint8_t v = 0;
             if (nvs_get_u8(h, "ds_style", &v) == ESP_OK && v <= 3) s_ds_style_val = v;
             nvs_close(h);

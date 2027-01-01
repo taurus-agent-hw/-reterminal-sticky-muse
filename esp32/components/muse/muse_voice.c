@@ -1169,7 +1169,7 @@ static bool hatch_reply(bool *delivered, const char *opening)
             case MUSE_HATCH_EV_SENT:
                 *delivered = true;
                 if (!speaking && !replied) {
-                    muse_state_set_caption("Note sent, waiting for Muse");
+                    muse_state_set_caption("語音已送出，等待 Muse 回覆…");
                 }
                 break;
             case MUSE_HATCH_EV_REPLY:
@@ -1366,6 +1366,7 @@ static const char *not_ready_reason(void)
 }
 
 static volatile bool s_resting;
+static _Atomic bool s_mic_paused;
 
 /*
  * Asleep on battery with nothing to do: power the codecs down (the loop rests
@@ -2675,7 +2676,7 @@ static void voice_task(void *arg)
              * reads false while resting, and briefly after a reply until the
              * wake task applies playback off. */
             bool rest = asleep && battery && !s_chirp && !s_mp3test && !s_loopback && !client_playing() &&
-                        !muse_wakeword_enabled();
+                        !muse_wakeword_enabled() && !atomic_load(&s_mic_paused);
 #if HOLD_NOTES
             /* A press goes first: send_held() leaves it queued and returns
              * without backing off, so retrying before it's read would spin. */
@@ -2770,8 +2771,13 @@ static void voice_task(void *arg)
                 }
                 continue;
             }
-            /* The 20 ms read paces this loop. */
-            idle_capture(false);
+            /* The 20 ms read paces this loop (yielded while Guitar Tuner holds the mic). */
+            if (atomic_load(&s_mic_paused)) {
+                (vTaskDelay)(pdMS_TO_TICKS(20));
+                voice_fed();
+            } else {
+                idle_capture(false);
+            }
             if (xQueueReceive(s_queue, &ev, 0) != pdTRUE) {
                 continue;
             }
@@ -3086,6 +3092,11 @@ void muse_voice_request_mp3test(void)
 bool muse_voice_resting(void)
 {
     return s_resting;
+}
+
+void muse_voice_set_mic_paused(bool paused)
+{
+    atomic_store(&s_mic_paused, paused);
 }
 
 bool muse_voice_notes_waiting(void)

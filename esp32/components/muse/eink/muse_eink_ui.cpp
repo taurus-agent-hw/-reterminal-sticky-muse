@@ -1,3 +1,4 @@
+#include "muse_eink_util.h"
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  *
@@ -45,9 +46,6 @@
 #include "driver/gpio.h"
 #endif
 #include "esp_wifi.h"
-#if CONFIG_PM_ENABLE
-#include "esp_pm.h"
-#endif
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
 #include "freertos/queue.h"
@@ -56,11 +54,14 @@
 
 #include "muse_eink.h"
 #include "muse_eink_priv.h"
+#include "taurus/muse_photo_clock_core.h"
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
 #include "muse_eink_taurus_chat.h"
 #include <dirent.h>
 #include "esp_random.h"
 #include "muse_sticky_push.h"
+#include "muse_sd_worker.h"
+#include "muse_nvs_store.h"
 extern "C" bool muse_eink_taurus_consume_push_open(void);
 #include "muse_clock.h"
 #include "sticky_env_rtc.h"
@@ -72,9 +73,11 @@ extern "C" bool muse_eink_taurus_consume_push_open(void);
 #include "muse_eink_weather.h"
 #include "muse_eink_notes.h"
 #include "muse_eink_pomodoro.h"
+#include "muse_eink_quiz.h"
 #include "muse_eink_calendar.h"
 #include "nvs.h"
 #include "taurus/sticky_battery_care.h"
+#include "taurus/sticky_perf_engine.h"
 #include <time.h>
 extern "C" bool muse_eink_taurus_flush_pending(void);
 #endif
@@ -134,8 +137,9 @@ static const char *TAG = "muse_eink";
 
 App *g_app;
 int g_w = 480, g_h = 800;
-static bool s_landscape = false;
+static std::atomic<bool> s_landscape{false};
 static void layout(void);
+static void draw_weather_icon_ex(int cx, int cy, int r, const char *summary, Color color, bool is_night);
 
 static EInkDisplay s_display(0, 0, 0, 0, 0, 0);   /* pins come from FreeInk's board profile */
 static freeink::ui::DisplayTarget *s_target;
@@ -143,7 +147,17 @@ freeink::ui::DisplayTarget *target(void) { return s_target; }
 static TaskHandle_t s_task, s_touch_task;
 static std::atomic<bool> s_ready{}, s_paused{}, s_dark{}, s_draw_now{}, s_want_face{};
 static std::atomic<bool> s_face_active{true}, s_image_shown{};
+static std::atomic<bool> s_clear_home_req{};
 static std::atomic<bool> s_pocket_lock{}; /* A72: timer-wake silent fetch touch gate */
+static std::atomic<int> s_pending_orient_req{-1}; /* -1=none, 0=portrait, 1=landscape */
+static std::atomic<bool> s_pending_orient_persist{false};
+static std::atomic<uint32_t> s_touch_wh{(480u << 16) | 800u};
+static std::atomic<bool> s_in_ink_atomic{false};
+static std::atomic<bool> s_in_notes_ink_atomic{false};
+static std::atomic<bool> s_want_hold_atomic{false};
+static std::atomic<bool> s_settings_atomic{false};
+static SemaphoreHandle_t s_ss_timer_mtx;
+static QueueHandle_t s_menu_key_q;
 static int s_fast_count;
 static std::atomic<bool> s_need_clean{true};
 static std::atomic<uint32_t> s_navigation_epoch{}, s_presented_epoch{};
@@ -166,6 +180,7 @@ struct TouchEvent {
     uint32_t epoch;
 };
 static QueueHandle_t s_touch_q;
+static std::atomic<bool> s_touch_processing{false};
 static std::atomic<bool> s_mic_visible{};
 
 static bool mic_available(void)
@@ -175,9 +190,10 @@ static bool mic_available(void)
 }
 
 struct TouchState {
-    bool was_down, mic, swallow;
-    int16_t x, y;
-    uint32_t epoch;
+    bool was_down{};
+    std::atomic<bool> mic{false}, swallow{false};
+    int16_t x{}, y{};
+    uint32_t epoch{};
 };
 static TouchState s_touch;
 
@@ -212,7 +228,8 @@ static void touch_sample(bool down, int16_t nx, int16_t ny)
             t.swallow = true;
             if (s_task) xTaskNotifyGive(s_task);
         } else if (mic_available()) {
-            int dx = t.x - g_w / 2, dy = t.y - (g_h - 50 - MIC_PX / 2);
+            constexpr int MIC_BOTTOM_PAD = 24;
+        int dx = t.x - g_w / 2, dy = t.y - (g_h - MIC_BOTTOM_PAD - MIC_PX / 2);
             const int r = MIC_PX / 2 + MIC_HIT_PAD;
             if (dx * dx + dy * dy <= r * r) {
                 muse_input_touch_talk(true);
@@ -234,8 +251,8 @@ static void touch_sample(bool down, int16_t nx, int16_t ny)
         s_last_mx = t.x;
         s_last_my = t.y;
     }
-    const bool in_ink = taurus_chat_in_handwriting() || notes_in_handwriting();
-    const int move_thresh = notes_in_handwriting() ? 4 : 6;
+    const bool in_ink = s_in_ink_atomic.load(std::memory_order_acquire);
+    const int move_thresh = s_in_notes_ink_atomic.load(std::memory_order_acquire) ? 4 : 6;
     if (!send_ev && down && t.was_down && in_ink) {
         if (abs(t.x - s_last_mx) >= move_thresh || abs(t.y - s_last_my) >= move_thresh) {
             s_last_mx = t.x;
@@ -243,7 +260,7 @@ static void touch_sample(bool down, int16_t nx, int16_t ny)
             send_ev = true;
             is_move = true;
         }
-    } else if (!send_ev && down && t.was_down && taurus_chat_want_hold_tick()) {
+    } else if (!send_ev && down && t.was_down && s_want_hold_atomic.load(std::memory_order_acquire)) {
         static int64_t s_last_hold_us = 0;
         int64_t now_us = esp_timer_get_time();
         if (now_us - s_last_hold_us >= 140000LL) {
@@ -260,9 +277,79 @@ static void touch_sample(bool down, int16_t nx, int16_t ny)
     t.was_down = down;
 }
 
+extern "C" bool muse_eink_is_touch_active(void)
+{
+    return !s_paused.load() && !s_dark.load() && !s_pocket_lock.load();
+}
+
 extern "C" bool muse_eink_is_pocket_locked(void)
 {
     return s_pocket_lock.load();
+}
+
+/* P2-2: USB Console touch injection directly into Sticky muse_eink queue */
+extern "C" bool muse_eink_ui_inject_touch(int x1, int y1, int x2, int y2, int ms)
+{
+    if (!s_touch_q || !s_task) return false;
+    bool waking = muse_state_asleep() || s_dark.load(std::memory_order_acquire);
+    muse_state_poke();
+    if (waking) {
+        muse_state_set_asleep(false);
+        xTaskNotifyGive(s_task);
+        for (int w = 0; w < 24 && s_dark.load(std::memory_order_acquire); ++w) {
+            vTaskDelay(pdMS_TO_TICKS(25));
+        }
+        if (s_dark.load(std::memory_order_acquire)) return false;
+    }
+    auto clamp_i = [](int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); };
+    ms = clamp_i(ms, 20, 2000);
+
+    if (uxQueueMessagesWaiting(s_touch_q) > 0 ||
+        s_touch_processing.load(std::memory_order_acquire) ||
+        s_clear_home_req.load(std::memory_order_acquire) ||
+        s_pending_orient_req.load(std::memory_order_acquire) != -1) {
+        for (int w = 0; w < 150; ++w) {
+            if (uxQueueMessagesWaiting(s_touch_q) == 0 &&
+                !s_touch_processing.load(std::memory_order_acquire) &&
+                !s_clear_home_req.load(std::memory_order_acquire) &&
+                s_pending_orient_req.load(std::memory_order_acquire) == -1) {
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+    }
+    uint32_t wh = s_touch_wh.load(std::memory_order_acquire);
+    int cur_w = (int)(wh >> 16);
+    int cur_h = (int)(wh & 0xFFFFu);
+    const int max_x = cur_w > 0 ? cur_w - 1 : 799;
+    const int max_y = cur_h > 0 ? cur_h - 1 : 799;
+    x1 = clamp_i(x1, 0, max_x);
+    y1 = clamp_i(y1, 0, max_y);
+    x2 = clamp_i(x2, 0, max_x);
+    y2 = clamp_i(y2, 0, max_y);
+    const uint32_t ep = s_navigation_epoch.load();
+    int64_t t0 = esp_timer_get_time();
+    TouchEvent ev_down = {(int16_t)x1, (int16_t)y1, true, false, t0, ep};
+    if (xQueueSend(s_touch_q, &ev_down, 0) != pdTRUE) return false;
+    xTaskNotifyGive(s_task);
+
+    const bool dragged = (x1 != x2 || y1 != y2);
+    const int steps = dragged ? 4 : 0;
+    const int step_ms = steps > 0 ? clamp_i(ms / (steps + 1), 10, 120) : ms;
+    for (int i = 1; i <= steps; ++i) {
+        vTaskDelay(pdMS_TO_TICKS(step_ms));
+        int ix = x1 + (x2 - x1) * i / steps;
+        int iy = y1 + (y2 - y1) * i / steps;
+        TouchEvent ev_mv = {(int16_t)ix, (int16_t)iy, true, true, esp_timer_get_time(), ep};
+        xQueueSend(s_touch_q, &ev_mv, 0);
+        xTaskNotifyGive(s_task);
+    }
+    if (steps == 0) vTaskDelay(pdMS_TO_TICKS(clamp_i(ms, 20, 500)));
+
+    TouchEvent ev_up = {(int16_t)x2, (int16_t)y2, false, false, esp_timer_get_time(), ep};
+    xQueueSend(s_touch_q, &ev_up, 0);
+    xTaskNotifyGive(s_task);
+    return true;
 }
 
 extern "C" void muse_eink_set_pocket_lock(bool locked)
@@ -299,16 +386,16 @@ static void touch_task(void *arg)
                 s_touch.mic = false;
                 s_touch.swallow = true;
             }
-            vTaskDelay(pdMS_TO_TICKS(100));
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(2000));
             continue;
         }
 #endif
         vTaskDelay(pdMS_TO_TICKS(TOUCH_POLL_MS));
         int16_t x = 0, y = 0;
         bool down = muse_board->touch_read(&x, &y);
-        if (down && s_landscape) {
-            int16_t lx = (int16_t)(s_display.getDisplayHeight() - 1 - y);
-            int16_t ly = x;
+        if (down && s_landscape.load(std::memory_order_acquire)) {
+            int16_t lx = y;
+            int16_t ly = (int16_t)(s_display.getDisplayHeight() - 1 - x);
             x = lx;
             y = ly;
         }
@@ -388,17 +475,47 @@ void draw_text_centered(int cx, int y, FontId font, const char *text, Color colo
 /* The next line of `text` that fits w px: broken at a space if it can be,
  * else between codepoints (as CJK breaks). Returns its length; *next is
  * where the following line starts. */
+static bool is_no_line_start_punct(const char *s, size_t step)
+{
+    if (step == 1) {
+        const char c = s[0];
+        return c == ',' || c == '.' || c == ';' || c == ':' || c == '!' || c == '?' || c == ')' || c == ']' || c == '}';
+    }
+    if (step == 3) {
+        static const char *const kKinsoku[] = {
+            "，", "。", "、", "；", "：", "！", "？", "）", "》", "」", "』", "】", "〉", "〕", "．", "…"
+        };
+        for (const char *p : kKinsoku) {
+            if (memcmp(s, p, 3) == 0) return true;
+        }
+    }
+    return false;
+}
+
 static size_t fit_line(FontId font, const char *text, int w, const char **next)
 {
     size_t brk = 0, i = 0;
-    for (; text[i] && text[i] != '\n'; i += utf8_len(text + i)) {
-        if (text[i] == ' ') brk = i;
-        size_t end = i + utf8_len(text + i);
+    for (; text[i] && text[i] != '\n'; ) {
+        size_t step = utf8_len(text + i);
+        size_t end = i + step;
         if (run_width(font, text, end) > w && i > 0) {
             size_t n = brk ? brk : i;
+            if (brk && is_no_line_start_punct(text + i, step) && brk == i) {
+                n = i;
+            }
             *next = text + n + (text[n] == ' ');
             return n;
         }
+        if (text[i] == ' ') {
+            brk = i;
+        } else if (step >= 3) {
+            /* Allow wrapping after CJK/fullwidth chars unless the next char is closing punctuation. */
+            size_t nstep = text[end] ? utf8_len(text + end) : 0;
+            if (!nstep || !is_no_line_start_punct(text + end, nstep)) {
+                brk = end;
+            }
+        }
+        i = end;
     }
     *next = text + i + (text[i] == '\n');
     return i;
@@ -500,48 +617,73 @@ static QuickPromptItem s_quick_prompts[kQuickPromptCount] = {
     { "待辦", "請從以下內容萃取出待辦事項與時間：" },
 };
 static bool s_quick_prompts_loaded = false;
+static portMUX_TYPE s_qp_mux = portMUX_INITIALIZER_UNLOCKED;
 static char s_pending_qp_label[24] = "";
 static char s_pending_qp_text[160] = "";
 
 static void quick_prompts_load(void)
 {
-    if (s_quick_prompts_loaded) return;
-    s_quick_prompts_loaded = true;
-    nvs_handle_t nh = 0;
-    if (nvs_open(kQuickPromptNvsNs, NVS_READONLY, &nh) != ESP_OK) return;
-    for (int i = 0; i < kQuickPromptCount; ++i) {
-        char lk[8], pk[8];
-        snprintf(lk, sizeof(lk), "l%d", i);
-        snprintf(pk, sizeof(pk), "p%d", i);
-        size_t llen = sizeof(s_quick_prompts[i].label);
-        size_t plen = sizeof(s_quick_prompts[i].prompt);
-        char lbuf[20] = {}, pbuf[128] = {};
-        if (nvs_get_str(nh, lk, lbuf, &llen) == ESP_OK && lbuf[0]) {
-            strlcpy(s_quick_prompts[i].label, lbuf, sizeof(s_quick_prompts[i].label));
-        }
-        if (nvs_get_str(nh, pk, pbuf, &plen) == ESP_OK && pbuf[0]) {
-            strlcpy(s_quick_prompts[i].prompt, pbuf, sizeof(s_quick_prompts[i].prompt));
+    portENTER_CRITICAL(&s_qp_mux);
+    bool loaded = s_quick_prompts_loaded;
+    portEXIT_CRITICAL(&s_qp_mux);
+    if (loaded) return;
+    QuickPromptItem tmp[kQuickPromptCount];
+    portENTER_CRITICAL(&s_qp_mux);
+    memcpy(tmp, s_quick_prompts, sizeof(tmp));
+    portEXIT_CRITICAL(&s_qp_mux);
+    if (muse_eink_util::ScopedNvsHandle nh(kQuickPromptNvsNs, NVS_READONLY); nh) {
+        for (int i = 0; i < kQuickPromptCount; ++i) {
+            char lk[8], pk[8];
+            snprintf(lk, sizeof(lk), "l%d", i);
+            snprintf(pk, sizeof(pk), "p%d", i);
+            size_t llen = sizeof(tmp[i].label);
+            size_t plen = sizeof(tmp[i].prompt);
+            char lbuf[20] = {}, pbuf[128] = {};
+            if (nvs_get_str(nh, lk, lbuf, &llen) == ESP_OK && lbuf[0]) {
+                strlcpy(tmp[i].label, lbuf, sizeof(tmp[i].label));
+            }
+            if (nvs_get_str(nh, pk, pbuf, &plen) == ESP_OK && pbuf[0]) {
+                strlcpy(tmp[i].prompt, pbuf, sizeof(tmp[i].prompt));
+            }
         }
     }
-    nvs_close(nh);
+    portENTER_CRITICAL(&s_qp_mux);
+    if (!s_quick_prompts_loaded) {
+        memcpy(s_quick_prompts, tmp, sizeof(s_quick_prompts));
+        s_quick_prompts_loaded = true;
+    }
+    portEXIT_CRITICAL(&s_qp_mux);
+}
+
+static void quick_prompts_snapshot(QuickPromptItem out[kQuickPromptCount])
+{
+    quick_prompts_load();
+    portENTER_CRITICAL(&s_qp_mux);
+    memcpy(out, s_quick_prompts, sizeof(QuickPromptItem) * kQuickPromptCount);
+    portEXIT_CRITICAL(&s_qp_mux);
 }
 
 extern "C" bool muse_ui_set_quick_prompt(int idx, const char *label, const char *prompt)
 {
     if (idx < 0 || idx >= kQuickPromptCount || !label || !label[0] || !prompt || !prompt[0]) return false;
     quick_prompts_load();
-    strlcpy(s_quick_prompts[idx].label, label, sizeof(s_quick_prompts[idx].label));
-    strlcpy(s_quick_prompts[idx].prompt, prompt, sizeof(s_quick_prompts[idx].prompt));
-    nvs_handle_t nh = 0;
-    if (nvs_open(kQuickPromptNvsNs, NVS_READWRITE, &nh) == ESP_OK) {
-        char lk[8], pk[8];
-        snprintf(lk, sizeof(lk), "l%d", idx);
-        snprintf(pk, sizeof(pk), "p%d", idx);
-        nvs_set_str(nh, lk, s_quick_prompts[idx].label);
-        nvs_set_str(nh, pk, s_quick_prompts[idx].prompt);
-        nvs_commit(nh);
-        nvs_close(nh);
+    char lcopy[20], pcopy[128];
+    strlcpy(lcopy, label, sizeof(lcopy));
+    strlcpy(pcopy, prompt, sizeof(pcopy));
+    muse_eink_util::ScopedNvsHandle nh(kQuickPromptNvsNs, NVS_READWRITE);
+    if (!nh) return false;
+    char lk[8], pk[8];
+    snprintf(lk, sizeof(lk), "l%d", idx);
+    snprintf(pk, sizeof(pk), "p%d", idx);
+    if (nvs_set_str(nh, lk, lcopy) != ESP_OK ||
+        nvs_set_str(nh, pk, pcopy) != ESP_OK ||
+        nvs_commit(nh) != ESP_OK) {
+        return false;
     }
+    portENTER_CRITICAL(&s_qp_mux);
+    strlcpy(s_quick_prompts[idx].label, lcopy, sizeof(s_quick_prompts[idx].label));
+    strlcpy(s_quick_prompts[idx].prompt, pcopy, sizeof(s_quick_prompts[idx].prompt));
+    portEXIT_CRITICAL(&s_qp_mux);
     request_draw();
     return true;
 }
@@ -554,14 +696,11 @@ extern "C" void muse_ui_reset_quick_prompts(void)
         { "紀錄", "請幫我整理並紀錄以下我說的內容：" },
         { "待辦", "請從以下內容萃取出待辦事項與時間：" },
     };
+    portENTER_CRITICAL(&s_qp_mux);
     memcpy(s_quick_prompts, kDefaults, sizeof(s_quick_prompts));
     s_quick_prompts_loaded = true;
-    nvs_handle_t nh = 0;
-    if (nvs_open(kQuickPromptNvsNs, NVS_READWRITE, &nh) == ESP_OK) {
-        nvs_erase_all(nh);
-        nvs_commit(nh);
-        nvs_close(nh);
-    }
+    portEXIT_CRITICAL(&s_qp_mux);
+    muse_eink_util::nvs_erase_all_commit(kQuickPromptNvsNs);
     request_draw();
 }
 
@@ -596,6 +735,23 @@ static void draw_art(int cx, int cy)
         draw_text_centered(zx + 24, zy + 1, FONT_M16, "Zzz", Color::Black);
     }
 #endif
+}
+
+void draw_muse_avatar_at(int cx, int cy, int px)
+{
+    if (!s_target || !s_art || !s_art_rows || px <= 0) return;
+    const int max_px = MUSE_PX_W * 5;
+    if (px > max_px) px = max_px;
+    render_art(px);
+    BitmapRef ref;
+    ref.data = s_art;
+    ref.width = (uint16_t)s_art_px;
+    ref.height = (uint16_t)s_art_px;
+    ref.format = BitmapFormat::BW1;
+    ref.progmem = false;
+    s_target->bitmap(Rect{(int16_t)(cx - s_art_px / 2), (int16_t)(cy - s_art_px / 2),
+                          (int16_t)s_art_px, (int16_t)s_art_px},
+                     ref, BitmapMode::Center);
 }
 
 /* ─── The face's state, as last drawn ───────────────────────────────────── */
@@ -774,11 +930,8 @@ static void draw_status_line(const Face &f, int y, int cx_override = -1)
     const bool show_power = (f.power[0] != '\0');
 #endif
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
-    const int wifi_r = f.answering ? 12 : 22;
-    const int wifi_w = wifi_r * 2 + 2;
-    const WifiBadgeState wb_st = (f.wifi_state == MUSE_WIFI_CONNECTED) ? WifiBadgeState::Connected
-                               : (f.wifi_state == MUSE_WIFI_CONNECTING) ? WifiBadgeState::Connecting
-                                                                        : WifiBadgeState::Disconnected;
+    /* Sticky shows Wi-Fi in the top-right header (Settings toggle) and via mascot XX eyes when disconnected. */
+    const int wifi_w = 0;
 #else
     const int wifi_w = f.wifi ? text_width(FONT_M14, LV_SYMBOL_WIFI) : 0;
 #endif
@@ -798,11 +951,7 @@ static void draw_status_line(const Face &f, int y, int cx_override = -1)
     int x = cx_pos - total / 2;
     int lh = line_height(FONT_M14);
     if (widths[0]) {
-#if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
-        draw_wifi_badge(x + wifi_r + 1, y + (f.answering ? 9 : 14), wifi_r, wb_st, Color::Black);
-#else
         draw_text(x, y, FONT_M14, LV_SYMBOL_WIFI);
-#endif
         x += widths[0] + 10;
     }
     if (widths[1]) {
@@ -918,6 +1067,122 @@ static void draw_roman_hour_serif(int cx, int top_y, int hour_12)
     }
 }
 
+static std::atomic<int> s_top_batt_pref{-1};
+static std::atomic<int> s_top_wifi_pref{-1};
+
+static void load_top_bar_prefs(void)
+{
+    if (s_top_batt_pref.load(std::memory_order_acquire) >= 0) return;
+    uint8_t vb = 0, vw = 0;
+    muse_eink_util::ScopedNvsHandle nh("ui_bar", NVS_READONLY);
+    if (nh) {
+        nvs_get_u8(nh, "show_batt", &vb);
+        nvs_get_u8(nh, "show_wifi", &vw);
+    }
+    s_top_batt_pref.store(vb ? 1 : 0, std::memory_order_release);
+    s_top_wifi_pref.store(vw ? 1 : 0, std::memory_order_release);
+}
+
+bool sticky_settings_show_top_batt(void)
+{
+    load_top_bar_prefs();
+    return s_top_batt_pref.load(std::memory_order_acquire) != 0;
+}
+
+void sticky_settings_set_show_top_batt(bool show)
+{
+    s_top_batt_pref.store(show ? 1 : 0, std::memory_order_release);
+    muse_eink_util::ScopedNvsHandle nh("ui_bar", NVS_READWRITE);
+    if (nh) {
+        nvs_set_u8(nh, "show_batt", show ? 1 : 0);
+        nvs_commit(nh);
+    }
+    s_draw_now = true;
+    request_draw();
+}
+
+bool sticky_settings_show_top_wifi(void)
+{
+    load_top_bar_prefs();
+    return s_top_wifi_pref.load(std::memory_order_acquire) != 0;
+}
+
+void sticky_settings_set_show_top_wifi(bool show)
+{
+    s_top_wifi_pref.store(show ? 1 : 0, std::memory_order_release);
+    muse_eink_util::ScopedNvsHandle nh("ui_bar", NVS_READWRITE);
+    if (nh) {
+        nvs_set_u8(nh, "show_wifi", show ? 1 : 0);
+        nvs_commit(nh);
+    }
+    s_draw_now = true;
+    request_draw();
+}
+
+bool muse_is_wifi_connected(void)
+{
+    return s_face.wifi_state == MUSE_WIFI_CONNECTED;
+}
+
+/* Row-by-row horizontal shear for faux-italic CJK/ASCII glyphs on 1bpp MSB-first framebuffer.
+ * Top rows shift right by +shear_px/2; bottom rows shift left by -shear_px/2. */
+void shear_rect_oblique(int x, int y, int w, int h, int shear_px)
+{
+    uint8_t *fb = s_display.getFrameBuffer();
+    if (!fb || w <= 0 || h <= 2 || shear_px == 0) return;
+    const int phys_w = s_display.getDisplayWidth();
+    const int phys_h = s_display.getDisplayHeight();
+    const int stride = s_display.getDisplayWidthBytes();
+    const bool landscape = s_landscape.load(std::memory_order_acquire);
+
+    auto map_pt = [&](int lx, int ly, int &px, int &py) -> bool {
+        if (lx < 0 || ly < 0 || lx >= g_w || ly >= g_h) return false;
+        if (!landscape) {
+            px = lx;
+            py = ly;
+        } else {
+            /* LandscapeCounterClockwise: logical (g_w=800, g_h=480) -> physical (480, 800) */
+            px = ly;
+            py = phys_h - 1 - lx;
+        }
+        return (px >= 0 && px < phys_w && py >= 0 && py < phys_h);
+    };
+
+    auto get_px = [&](int lx, int ly) -> bool {
+        int px = 0, py = 0;
+        if (!map_pt(lx, ly, px, py)) return false; /* white */
+        const uint8_t bit = 0x80u >> (px & 7);
+        return (fb[py * stride + (px >> 3)] & bit) == 0; /* true = ink (black) */
+    };
+
+    auto set_px = [&](int lx, int ly, bool ink) {
+        int px = 0, py = 0;
+        if (!map_pt(lx, ly, px, py)) return;
+        uint8_t &b = fb[py * stride + (px >> 3)];
+        const uint8_t bit = 0x80u >> (px & 7);
+        if (ink) b &= ~bit;
+        else b |= bit;
+    };
+
+    /* Stack row scratch buffer (up to 512 px wide contiguous italic run) */
+    uint8_t row_buf[512];
+    const int max_w = (w < 512) ? w : 512;
+    const int pad = (shear_px > 0 ? shear_px : -shear_px) / 2 + 1;
+    for (int ry = 0; ry < h; ++ry) {
+        const int shift = ((h - 1 - ry) * shear_px) / (h - 1) - (shear_px / 2);
+        if (shift == 0) continue;
+        for (int rx = 0; rx < max_w; ++rx) {
+            row_buf[rx] = get_px(x + rx, y + ry) ? 1 : 0;
+        }
+        for (int rx = -pad; rx < max_w + pad; ++rx) {
+            set_px(x + rx, y + ry, false);
+        }
+        for (int rx = 0; rx < max_w; ++rx) {
+            if (row_buf[rx]) set_px(x + rx + shift, y + ry, true);
+        }
+    }
+}
+
 void draw_icon_lock(int x, int y, Color color)
 {
     Paint ink = Paint::solid(color);
@@ -942,18 +1207,30 @@ static void draw_sticky_clock_header(const sticky_clock_snap_t &snap, bool deep_
     /* Clear top clock band y = 0 .. 176 */
     s_target->fill(Rect{0, 0, (int16_t)band_w, 176}, Paint::solid(Color::White));
 
-    /* Top-right status slot: low-battery alert (<= 20%) takes priority; Pocket Lock
-     * padlock replaces it when > 20% or sits cleanly to its left when both are active. */
+    /* Top-right status slot: Battery & Wi-Fi default hidden (configurable in Settings).
+     * Low battery (<15%) auto-shows as a safety reminder; unknown batt shows "--%". */
     int right_x = g_w - 20;
-    if (snap.batt_pct >= 0 && snap.batt_pct <= 20) {
+    const bool low_batt = (snap.batt_pct >= 0 && snap.batt_pct < 15);
+    if (sticky_settings_show_top_batt() || low_batt) {
         char bstr[12];
-        snprintf(bstr, sizeof(bstr), "%d%%", (int)snap.batt_pct);
+        if (snap.batt_pct >= 0 && snap.batt_pct <= 100) {
+            snprintf(bstr, sizeof(bstr), "%d%%", (int)snap.batt_pct);
+        } else {
+            strlcpy(bstr, "--%", sizeof(bstr));
+        }
         int bw = text_width(FONT_M14, bstr);
         int bx = right_x - bw;
         int batt_x = bx - 26;
         draw_icon_batt(batt_x, 12, (int)snap.batt_pct, Color::Black);
         draw_text(bx, 10, FONT_M14, bstr, Color::Black);
-        right_x = batt_x - 8;
+        right_x = batt_x - 10;
+    }
+    if (sticky_settings_show_top_wifi()) {
+        const WifiBadgeState wst = (s_face.wifi_state == MUSE_WIFI_CONNECTED)
+            ? WifiBadgeState::Connected
+            : ((s_face.wifi_state == MUSE_WIFI_CONNECTING) ? WifiBadgeState::Connecting : WifiBadgeState::Disconnected);
+        draw_wifi_badge(right_x - 10, 18, 8, wst, Color::Black);
+        right_x -= 28;
     }
     if (s_pocket_lock.load()) {
         draw_icon_lock(right_x - 14, 10, Color::Black);
@@ -963,6 +1240,7 @@ static void draw_sticky_clock_header(const sticky_clock_snap_t &snap, bool deep_
     if (deep_sleep_mode) {
         if (snap.valid) {
             draw_roman_hour_serif(cx, 20, snap.hour % 12);
+            draw_text_centered(cx, 90, FONT_M14, (snap.hour < 12) ? "AM" : "PM", Color::Black);
         } else {
             draw_text_centered(cx, 12, FONT_M84, "--", Color::Black, 2);
         }
@@ -1120,8 +1398,14 @@ static void draw_sticky_sun_moon_arc(Screen &screen, const Face &f)
     char sr_str[8], ss_str[8];
     snprintf(sr_str, sizeof(sr_str), "%02d:%02d", sr_min / 60, sr_min % 60);
     snprintf(ss_str, sizeof(ss_str), "%02d:%02d", ss_min / 60, ss_min % 60);
-    draw_text(cx - rx - 20, arc_y - 20, FONT_M16, is_day ? sr_str : ss_str, Color::Black);
-    draw_text(cx + rx - 26, arc_y - 20, FONT_M16, is_day ? ss_str : sr_str, Color::Black);
+    const char *left_t = is_day ? sr_str : ss_str;
+    const char *right_t = is_day ? ss_str : sr_str;
+    const int lt_w = text_width(FONT_M16, left_t);
+    const int rt_w = text_width(FONT_M16, right_t);
+    /* Place sunset/sunrise timestamps cleanly outside the arc endpoints so the moon/sun icon never overlaps. */
+    const int ts_y = arc_y - line_height(FONT_M16) - 4;
+    draw_text(std::max(8, cx - rx - lt_w - 4), ts_y, FONT_M16, left_t, Color::Black);
+    draw_text(std::min(g_w - rt_w - 8, cx + rx + 4), ts_y, FONT_M16, right_t, Color::Black);
 
     /* Compact Icon-first Weather or Unread External Message Notification Strip */
     int unread = taurus_chat_unread_count();
@@ -1159,7 +1443,7 @@ static void draw_sticky_sun_moon_arc(Screen &screen, const Face &f)
                 int rw = ppart[0] ? (22 + text_width(FONT_M20, ppart)) : 0;
                 int gap = rw ? 22 : 0;
                 int wx_x = cx - (iw + 8 + tw + gap + rw) / 2;
-                draw_weather_icon(wx_x + 14, wy + 12, 14, wbuf, Color::Black);
+                draw_weather_icon_ex(wx_x + 14, wy + 12, 14, wbuf, Color::Black, !is_day);
                 draw_text(wx_x + iw + 8, wy, FONT_M20, tpart, Color::Black);
                 if (rw) {
                     int rx_x = wx_x + iw + 8 + tw + gap;
@@ -1169,11 +1453,11 @@ static void draw_sticky_sun_moon_arc(Screen &screen, const Face &f)
             } else {
                 int tw = text_width(FONT_M16, wbuf);
                 int wx_x = std::max(8, cx - (32 + tw) / 2);
-                draw_weather_icon(wx_x + 12, wy + 10, 12, wbuf, Color::Black);
+                draw_weather_icon_ex(wx_x + 12, wy + 10, 12, wbuf, Color::Black, !is_day);
                 draw_text(wx_x + 32, wy + 2, FONT_M16, wbuf, Color::Black);
             }
         } else {
-            draw_weather_icon(cx, wy + 12, 14, nullptr, Color::Black);
+            /* No weather cache yet: keep home screen clean without a placeholder icon */
         }
         /* Group device-detected indoor temperature & humidity with clear spacing above dock */
         const auto &snap = f.clock_snap;
@@ -1235,7 +1519,7 @@ static void face_screen(Screen &screen, const Face &f)
     if (bar > 0) s_target->fill(Rect{(int16_t)bar_x, (int16_t)(g_h - 6), (int16_t)bar, 6}, Paint::solid(Color::Black));
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
     if (f.answering) {
-        /* Collapse top giant clock & mascot while displaying reply: compact 36px top bar + expanded reading area */
+        /* Official layout: keep mascot visible above caption/reply instead of hiding into a blank waiting page. */
         s_target->fill(Rect{0, 0, (int16_t)g_w, 36}, Paint::solid(Color::White));
         if (f.clock_snap.valid) {
             int disp_h = f.clock_snap.hour;
@@ -1244,8 +1528,12 @@ static void face_screen(Screen &screen, const Face &f)
             snprintf(tmini, sizeof(tmini), "%02d:%02d", disp_h, (int)f.clock_snap.min);
             draw_text(16, 8, FONT_M16, tmini, Color::Black);
         }
-        draw_status_line(f, 10);
         s_target->fill(Rect{20, 35, (int16_t)(g_w - 40), 1}, Paint::solid(Color::Black));
+        const int a_px = (s_read.px > 0) ? s_read.px : 112;
+        const int a_cy = 44 + a_px / 2;
+        draw_muse_avatar_at(cx, a_cy, a_px);
+        frame.hit(Rect{(int16_t)(cx - a_px / 2), (int16_t)(a_cy - a_px / 2), (int16_t)a_px, (int16_t)a_px},
+                  ACTION_MUSE);
     } else {
         const bool land = (g_w > g_h);
         const int face_cx = land ? (g_w * 3 / 4) : cx;
@@ -1276,12 +1564,13 @@ static void face_screen(Screen &screen, const Face &f)
     const int cap_top = 179 - cap_h;
     if (f.answering) {
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
+        const int a_px = (s_read.px > 0) ? s_read.px : 112;
         const int rw = g_w - 32;
-        const int rtop = 44;
+        const int rtop = 44 + a_px + 12;
         const int footer_y = g_h - 62;
         const int rh = footer_y - rtop - 6;
         const int rlh = line_height(FONT_M20) + 6;
-        const int rlines = (rh > rlh) ? (rh / rlh) : 10;
+        const int rlines = (rh > rlh) ? (rh / rlh) : 6;
         draw_wrapped(16, rtop, rw, FONT_M20, f.caption, rlines, 6, false);
         /* Footer hint bar: Page indicator + [點此看全文 >] */
         s_target->fill(Rect{20, (int16_t)footer_y, (int16_t)(g_w - 40), 1}, Paint::solid(Color::Black));
@@ -1343,6 +1632,8 @@ static void face_screen(Screen &screen, const Face &f)
             draw_text_centered(face_cx, by_text, bfont, s_muse_bubble, Color::Black);
 
             /* Large 2x2 customizable voice quick-prompt buttons (NVS-backed for Muse updates) */
+            QuickPromptItem qp_snap[kQuickPromptCount];
+            quick_prompts_snapshot(qp_snap);
             const freeink::ui::ActionId pacts[4] = { ACTION_QP_0, ACTION_QP_1, ACTION_QP_2, ACTION_QP_3 };
             for (int pi = 0; pi < kQuickPromptCount; ++pi) {
                 int col = pi % 2;
@@ -1351,7 +1642,7 @@ static void face_screen(Screen &screen, const Face &f)
                         (int16_t)pw, (int16_t)ph};
                 s_target->fill(pr, Paint::solid(Color::White), 12);
                 s_target->stroke(pr, Paint::solid(Color::Black), 2, 12);
-                const char *lbl = s_quick_prompts[pi].label;
+                const char *lbl = qp_snap[pi].label;
                 FontId pfont = (text_width(FONT_M28, lbl) <= pw - 20) ? FONT_M28 : FONT_M20;
                 int py_text = pr.y + (ph - line_height(pfont)) / 2;
                 draw_text_centered(pr.x + pw / 2, py_text, pfont, lbl, Color::Black);
@@ -1492,11 +1783,14 @@ static void draw_pairing(const Face &f)
 /* ─── Images (display.draw_url) ─────────────────────────────────────────── */
 
 static SemaphoreHandle_t s_image_mutex;
+static SemaphoreHandle_t s_fb_mtx;
 static uint16_t *s_image_buf;       /* RGB565, the screen's size */
+static int s_image_buf_w = 0, s_image_buf_h = 0;
 /* Dithered to four grays, once complete, as two 1-bit masks in screen
  * coordinates: ink in the LSB and the MSB plane of FreeInk's absolute
  * grayscale (black 00, dark 10, light 01, white 11, as LSB MSB). */
 static uint8_t *s_image_bits;       /* the LSB mask, then the MSB mask */
+static int s_image_bits_w = 0, s_image_bits_h = 0;
 static std::atomic<bool> s_image_new{};
 
 static void image_hide(void)
@@ -1505,10 +1799,14 @@ static void image_hide(void)
     if (s_image_buf) {
         heap_caps_free(s_image_buf);
         s_image_buf = nullptr;
+        s_image_buf_w = 0;
+        s_image_buf_h = 0;
     }
     if (s_image_bits) {
         heap_caps_free(s_image_bits);
         s_image_bits = nullptr;
+        s_image_bits_w = 0;
+        s_image_bits_h = 0;
     }
     bool shown = s_image_shown;
     s_image_shown = false;
@@ -1522,30 +1820,33 @@ static void image_hide(void)
 }
 
 /* Floyd-Steinberg to four grays, as muse_ui.c's dither_gray4_565: each pixel
- * black, 85, 170 or white, the panel's four tones. */
+ * black, 85, 170 or white, the panel's four tones. Caller holds s_image_mutex. */
 static void dither_image(void)
 {
-    int stride = (g_w + 7) / 8;
-    size_t plane = (size_t)stride * g_h;
+    const int iw = s_image_buf_w;
+    const int ih = s_image_buf_h;
+    if (!s_image_buf || iw <= 0 || ih <= 0) return;
+    int stride = (iw + 7) / 8;
+    size_t plane = (size_t)stride * (size_t)ih;
     uint8_t *bits = (uint8_t *)heap_caps_calloc(2 * plane, 1, MALLOC_CAP_SPIRAM);
-    int16_t *err = (int16_t *)calloc(2 * (size_t)(g_w + 2), sizeof(int16_t));
+    int16_t *err = (int16_t *)calloc(2 * (size_t)(iw + 2), sizeof(int16_t));
     if (!bits || !err) {
         heap_caps_free(bits);
         free(err);
         return;
     }
-    int16_t *cur = err, *next = err + g_w + 2;
-    for (int y = 0; y < g_h; y++) {
-        memset(next, 0, (size_t)(g_w + 2) * sizeof(*next));
-        for (int x = 0; x < g_w; x++) {
-            uint16_t p = s_image_buf[(size_t)y * g_w + x];
+    int16_t *cur = err, *next = err + iw + 2;
+    for (int y = 0; y < ih; y++) {
+        memset(next, 0, (size_t)(iw + 2) * sizeof(*next));
+        for (int x = 0; x < iw; x++) {
+            uint16_t p = s_image_buf[(size_t)y * (size_t)iw + (size_t)x];
             int r = (p >> 11) & 31, g = (p >> 5) & 63, b = p & 31;
             int v = ((77 * (r * 255 / 31) + 150 * (g * 255 / 63) + 29 * (b * 255 / 31)) >> 8) + cur[x + 1];
             int level = (v * 3 + 127) / 255;
             level = level < 0 ? 0 : level > 3 ? 3 : level;
             int e = v - level * 85;
             uint8_t bit = 0x80 >> (x & 7);
-            size_t at = (size_t)y * stride + (x >> 3);
+            size_t at = (size_t)y * (size_t)stride + (size_t)(x >> 3);
             if (level == 0 || level == 2) bits[at] |= bit;           /* LSB 0: black, light */
             if (level == 0 || level == 1) bits[plane + at] |= bit;   /* MSB 0: black, dark */
             cur[x + 2] += (int16_t)(e * 7 / 16);
@@ -1560,6 +1861,8 @@ static void dither_image(void)
     free(err);
     heap_caps_free(s_image_bits);
     s_image_bits = bits;
+    s_image_bits_w = iw;
+    s_image_bits_h = ih;
 }
 
 /* An image in four grays: each plane drawn through the target (which turns
@@ -1569,8 +1872,10 @@ static bool present_image(void)
 {
     /* The command/fetch tasks can hide or replace either plane. Keep their
      * lifetime locked through presentation, not just while loading a pointer. */
+    /* Render planes under s_image_mutex + s_fb_mtx, then release s_image_mutex before
+     * slow SPI display so incoming fetch/RPC callers never stall on portMAX_DELAY. */
     xSemaphoreTake(s_image_mutex, portMAX_DELAY);
-    if (!s_image_shown || !s_image_bits) {
+    if (!s_image_shown || !s_image_bits || s_image_bits_w != g_w || s_image_bits_h != g_h) {
         xSemaphoreGive(s_image_mutex);
         return false;
     }
@@ -1579,32 +1884,69 @@ static bool present_image(void)
     size_t fb_len = (size_t)s_display.getDisplayWidthBytes() * s_display.getDisplayHeight();
     static uint8_t *planes;
     if (!planes) planes = (uint8_t *)heap_caps_malloc(2 * fb_len, MALLOC_CAP_SPIRAM);
-    size_t plane = (size_t)((g_w + 7) / 8) * g_h;
+    const int iw = s_image_bits_w;
+    const int ih = s_image_bits_h;
+    size_t plane = (size_t)((iw + 7) / 8) * (size_t)ih;
+    if (s_fb_mtx) xSemaphoreTake(s_fb_mtx, portMAX_DELAY);
     for (int i = 0; i < 2; i++) {
         memset(fb, 0xFF, fb_len);
         BitmapRef ref;
         ref.data = s_image_bits + i * plane;
-        ref.width = (uint16_t)g_w;
-        ref.height = (uint16_t)g_h;
+        ref.width = (uint16_t)iw;
+        ref.height = (uint16_t)ih;
         ref.format = BitmapFormat::BW1;
         ref.progmem = false;
-        s_target->bitmap(Rect{0, 0, (int16_t)g_w, (int16_t)g_h}, ref, BitmapMode::Center);
+        s_target->bitmap(Rect{0, 0, (int16_t)iw, (int16_t)ih}, ref, BitmapMode::Center);
         draw_pairing(s_face);
         if (planes) memcpy(planes + i * fb_len, fb, fb_len);
     }
-    /* The framebuffer keeps the MSB plane: the black-and-dark half, for a
-     * panel without four tones. */
-    if (planes && s_display.displayGrayscaleBase(freeink::GrayscaleMode::Absolute)) {
-        s_display.copyGrayscaleBuffers(planes, planes + fb_len);
-        s_display.displayGrayBuffer();
+    xSemaphoreGive(s_image_mutex);
+    if (planes) {
+        if (s_fb_mtx) xSemaphoreGive(s_fb_mtx);
+        if (s_display.displayGrayscaleBase(freeink::GrayscaleMode::Absolute)) {
+            s_display.copyGrayscaleBuffers(planes, planes + fb_len);
+            s_display.displayGrayBuffer();
+        } else {
+            s_display.displayBuffer(EInkDisplay::FULL_REFRESH);
+        }
     } else {
         s_display.displayBuffer(EInkDisplay::FULL_REFRESH);
+        if (s_fb_mtx) xSemaphoreGive(s_fb_mtx);
     }
     s_need_clean = true;   /* back to black and white with a full refresh */
     s_fast_count = 0;
-    xSemaphoreGive(s_image_mutex);
     return true;
 }
+
+#if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
+static bool show_saved_g4_impl(const char *path, bool wake_device)
+{
+    if (!s_ready || !path || !path[0]) return false;
+    uint8_t *bits = nullptr;
+    int w = 0, h = 0;
+    if (!sticky_push_load_image_bits(path, &bits, &w, &h) || !bits) {
+        if (bits) heap_caps_free(bits);
+        return false;
+    }
+    xSemaphoreTake(s_image_mutex, portMAX_DELAY);
+    if (w != g_w || h != g_h) {
+        xSemaphoreGive(s_image_mutex);
+        heap_caps_free(bits);
+        return false;
+    }
+    heap_caps_free(s_image_bits);
+    s_image_bits = bits;
+    s_image_bits_w = w;
+    s_image_bits_h = h;
+    s_image_new = true;
+    xSemaphoreGive(s_image_mutex);
+    if (wake_device) {
+        muse_state_set_asleep(false);
+    }
+    request_draw();
+    return true;
+}
+#endif
 
 /* ─── The loop ──────────────────────────────────────────────────────────── */
 
@@ -1622,9 +1964,20 @@ void request_draw(void)
     if (s_task) xTaskNotifyGive(s_task);
 }
 
+static std::atomic<uint16_t> s_pending_refresh_weight{1};
+
 void request_clean_refresh(void)
 {
     s_need_clean = true;
+    s_draw_now = true;
+    if (s_task) xTaskNotifyGive(s_task);
+}
+
+void request_weighted_refresh(uint16_t weight)
+{
+    if (weight < 1u) weight = 1u;
+    uint16_t prev = s_pending_refresh_weight.load(std::memory_order_relaxed);
+    while (weight > prev && !s_pending_refresh_weight.compare_exchange_weak(prev, weight, std::memory_order_acq_rel)) {}
     s_draw_now = true;
     if (s_task) xTaskNotifyGive(s_task);
 }
@@ -1635,6 +1988,7 @@ void request_face(void)
     request_draw();
 }
 
+static void draw_toast_overlay(void);
 static void root_screen(Screen &screen, void *)
 {
     s_render_image = s_image_shown;
@@ -1645,6 +1999,14 @@ static void root_screen(Screen &screen, void *)
         return;
     }
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
+    if (s_dark && s_face.ds_sleeping_banner) {
+        /* Always draw Roman clock + calendar in Stage 2 deep sleep / Style 1 sleep,
+         * even if Settings or a sub-app was open when sleep triggered. */
+        s_mic_visible = false;
+        face_screen(screen, s_face);
+        draw_toast_overlay();
+        return;
+    }
     if (toolbox_is_open()) {
         s_mic_visible = false;
         toolbox_screen(screen);
@@ -1666,6 +2028,9 @@ static void root_screen(Screen &screen, void *)
     } else if (notes_is_open()) {
         s_mic_visible = false;
         notes_screen(screen);
+    } else if (quiz_is_open()) {
+        s_mic_visible = false;
+        quiz_screen(screen);
     } else if (pomodoro_is_open()) {
         s_mic_visible = false;
         pomodoro_screen(screen);
@@ -1702,8 +2067,13 @@ static void on_muse(const ActionEvent &, void *)
         else snprintf(s_muse_bubble, sizeof(s_muse_bubble), "夜深了，早點休息喔");
     } else if (s_muse_bubble_idx == 1 && s_face.clock_snap.temp_x10 != INT16_MIN) {
         int t = s_face.clock_snap.temp_x10;
-        snprintf(s_muse_bubble, sizeof(s_muse_bubble), "室內 %d.%d°C  濕度 %d%%",
-                 t / 10, abs(t % 10), (int)(s_face.clock_snap.rh_x10 / 10));
+        if (s_face.clock_snap.rh_x10 != INT16_MIN) {
+            snprintf(s_muse_bubble, sizeof(s_muse_bubble), "室內 %d.%d°C  濕度 %d%%",
+                     t / 10, abs(t % 10), (int)(s_face.clock_snap.rh_x10 / 10));
+        } else {
+            snprintf(s_muse_bubble, sizeof(s_muse_bubble), "室內溫度 %d.%d°C",
+                     t / 10, abs(t % 10));
+        }
     } else if (s_muse_bubble_idx == 2 && s_face.clock_snap.batt_pct >= 0) {
         snprintf(s_muse_bubble, sizeof(s_muse_bubble), "目前電量 %d%%，運作正常", (int)s_face.clock_snap.batt_pct);
     } else {
@@ -1720,62 +2090,112 @@ static void on_image(const ActionEvent &, void *)
     image_hide();
 }
 
+static sticky_perf::PartialRefreshScheduler s_refresh_sched{};
+
 static void present(void)
 {
+    const uint16_t refresh_weight = s_pending_refresh_weight.exchange(1u, std::memory_order_acq_rel);
     if (s_board_rendering && s_board_rendering->present) {
         bool clean = s_need_clean.exchange(false);
         const bool in_ink_active = taurus_chat_in_handwriting() || notes_in_handwriting();
-        if (!clean && !in_ink_active && ++s_fast_count >= CLEAN_EVERY) {
-            clean = true;
+        const bool typing_active = in_ink_active || taurus_chat_is_open();
+        if (in_ink_active) {
+            if (clean) {
+                s_refresh_sched.reset();
+                s_fast_count = 0;
+            }
+        } else {
+            clean = s_refresh_sched.shouldUseFullRefreshWeighted(clean, typing_active, refresh_weight);
+            if (clean) {
+                s_fast_count = 0;
+                ESP_LOGI(TAG, "present clean set=%d land=%d tb=%d",
+                         (int)s_settings, (int)s_landscape.load(std::memory_order_relaxed),
+                         (int)toolbox_is_open());
+            } else {
+                ++s_fast_count;
+            }
         }
-        if (clean) s_fast_count = 0;
         return s_board_rendering->present(clean);
     }
-    bool clean = s_need_clean.exchange(false) || ++s_fast_count >= CLEAN_EVERY;
+    bool clean = s_need_clean.exchange(false);
+    clean = s_refresh_sched.shouldUseFullRefreshWeighted(clean, false, refresh_weight);
     int64_t t = esp_timer_get_time();
     s_display.displayBuffer(clean ? EInkDisplay::FULL_REFRESH : EInkDisplay::FAST_REFRESH);
     ESP_LOGI(TAG, "redraw: %s refresh %d ms (img=%d dark=%d)",
              clean ? "full" : "fast", (int)((esp_timer_get_time() - t) / 1000),
              (int)s_image_shown.load(), (int)s_dark.load());
     if (clean) s_fast_count = 0;
+    else ++s_fast_count;
 }
 
 static bool s_pull_menu = false;
 static bool s_pull_sleep_sub = false;
 static int s_sleep_override = -1;  /* -1=Settings default, 0=Clock, 1=Calendar, 2=PhotoFrame, 3=Photo */
+static char s_toast_msg[64] = {};
+static int64_t s_toast_until_us = 0;
+
+static void show_toast(const char *msg, int duration_ms = 2000)
+{
+    if (!msg || !msg[0]) {
+        s_toast_msg[0] = '\0';
+        s_toast_until_us = 0;
+        return;
+    }
+    strlcpy(s_toast_msg, msg, sizeof(s_toast_msg));
+    s_toast_until_us = esp_timer_get_time() + (int64_t)duration_ms * 1000LL;
+}
+
+static void draw_toast_overlay(void)
+{
+    if (!s_toast_msg[0] || !s_target) return;
+    if (esp_timer_get_time() >= s_toast_until_us) {
+        s_toast_msg[0] = '\0';
+        s_toast_until_us = 0;
+        return;
+    }
+    const int tw = text_width(FONT_M16, s_toast_msg);
+    const int lh = line_height(FONT_M16);
+    const int pw = std::min(g_w - 24, tw + 36);
+    const int ph = lh + 18;
+    const Rect pill{(int16_t)((g_w - pw) / 2), (int16_t)(g_h - ph - 28), (int16_t)pw, (int16_t)ph};
+    s_target->fill(pill, Paint::solid(Color::White), 8);
+    s_target->stroke(pill, Paint::solid(Color::Black), 2, 8);
+    draw_text_centered(g_w / 2, pill.y + (ph - lh) / 2, FONT_M16, s_toast_msg, Color::Black);
+}
 
 static bool load_saved_landscape(void)
 {
-    uint8_t v = 0;
-    nvs_handle_t nh = 0;
-    if (nvs_open("sticky_ui", NVS_READONLY, &nh) == ESP_OK) {
-        nvs_get_u8(nh, "land", &v);
-        nvs_close(nh);
-    }
-    return v != 0;
+    return muse_eink_util::nvs_get_u8_or("sticky_ui", "land", 0) != 0;
 }
 
 static void save_landscape(bool land)
 {
-    nvs_handle_t nh = 0;
-    if (nvs_open("sticky_ui", NVS_READWRITE, &nh) == ESP_OK) {
-        nvs_set_u8(nh, "land", land ? 1 : 0);
-        nvs_commit(nh);
-        nvs_close(nh);
-    }
+    muse_eink_util::nvs_set_u8_commit("sticky_ui", "land", land ? 1 : 0);
 }
 
 static void apply_orientation(bool landscape, bool persist)
 {
-    s_landscape = landscape;
+    s_landscape.store(landscape, std::memory_order_release);
     if (persist) save_landscape(landscape);
     if (s_target) {
-        s_target->setOrientation(landscape ? freeink::ui::Orientation::Portrait
-                                           : freeink::ui::Orientation::LandscapeCounterClockwise);
+        if (s_image_mutex) xSemaphoreTake(s_image_mutex, portMAX_DELAY);
+        s_target->setOrientation(landscape ? freeink::ui::Orientation::LandscapeCounterClockwise
+                                           : freeink::ui::Orientation::Portrait);
         g_w = s_target->logicalWidth();
         g_h = s_target->logicalHeight();
+        s_touch_wh.store(((uint32_t)(uint16_t)g_w << 16) | (uint32_t)(uint16_t)g_h, std::memory_order_release);
+        /* NEW-P0-A: reset clip rect to full new logical bounds so prior Settings clip never truncates 480x480. */
+        s_target->setClipRect(Rect{0, 0, (int16_t)g_w, (int16_t)g_h});
+        if (s_image_buf && (s_image_buf_w != g_w || s_image_buf_h != g_h)) {
+            heap_caps_free(s_image_buf);
+            s_image_buf = nullptr;
+            s_image_buf_w = 0;
+            s_image_buf_h = 0;
+        }
+        if (s_image_mutex) xSemaphoreGive(s_image_mutex);
         if (g_app) g_app->setDevice(s_target->deviceContext());
     }
+    navigation_changed();
     layout();
     s_need_clean = true;
 }
@@ -1784,12 +2204,12 @@ static void apply_orientation(bool landscape, bool persist)
 static Rect pull_menu_rect(bool sleep_sub)
 {
     if (g_w > g_h) {
-        const int pw = std::min(g_w - 48, 680);
+        const int pw = std::min(g_w - 32, 700);
         const int px = (g_w - pw) / 2;
         const int ph = sleep_sub ? 172 : 154;
-        return Rect{(int16_t)px, 12, (int16_t)pw, (int16_t)ph};
+        return Rect{(int16_t)px, 6, (int16_t)pw, (int16_t)ph};
     }
-    return Rect{16, 16, (int16_t)(g_w - 32), (int16_t)(sleep_sub ? 186 : 164)};
+    return Rect{8, 6, (int16_t)(g_w - 16), (int16_t)(sleep_sub ? 186 : 164)};
 }
 
 static Rect pull_menu_item_rect(const Rect &box, int idx, bool sleep_sub)
@@ -1902,6 +2322,8 @@ static void draw_pull_icon_sd(int x, int y, bool present, Color ink)
 static void draw_pull_menu(void)
 {
     const Rect box = pull_menu_rect(s_pull_sleep_sub);
+    /* Clear background top status strip so Home battery icon never peeks behind the pull-down menu. */
+    s_target->fill(Rect{0, 0, (int16_t)g_w, 34}, Paint::solid(Color::White));
     s_target->fill(box, Paint::solid(Color::White), 12);
     s_target->stroke(box, Paint::solid(Color::Black), 2, 12);
 
@@ -1937,7 +2359,7 @@ static void draw_pull_menu(void)
         const bool unread = taurus_chat_unread_count() > 0;
         for (int i = 0; i < 5; ++i) {
             const Rect ir = pull_menu_item_rect(box, i, false);
-            const bool active = (i == 1 && s_landscape) || (i == 2 && !muted);
+            const bool active = (i == 1 && s_landscape.load(std::memory_order_acquire)) || (i == 2 && !muted);
             if (active) {
                 s_target->fill(Rect{(int16_t)(ir.x + 4), (int16_t)(ir.y + 2), (int16_t)(ir.width - 8), (int16_t)(ir.height - 4)},
                                Paint::solid(Color::Black), 8);
@@ -1980,20 +2402,26 @@ static void draw_pull_menu(void)
 static void draw(const InputSnapshot &input)
 {
     /* Paper first: FreeInk's fill plots pixel by pixel, a memset doesn't. */
+    if (s_fb_mtx) xSemaphoreTake(s_fb_mtx, portMAX_DELAY);
     memset(s_display.getFrameBuffer(), 0xFF, (size_t)s_display.getDisplayWidthBytes() * s_display.getDisplayHeight());
     uint32_t epoch = s_navigation_epoch.load();
     g_app->render(input);
+    if (s_fb_mtx) xSemaphoreGive(s_fb_mtx);
     if (!present_image()) {
         if (s_render_image) {
             /* A hide raced rendering: rebuild the face/Settings and its hit
              * regions before presenting, rather than showing a blank frame. */
+            if (s_fb_mtx) xSemaphoreTake(s_fb_mtx, portMAX_DELAY);
             memset(s_display.getFrameBuffer(), 0xFF,
                    (size_t)s_display.getDisplayWidthBytes() * s_display.getDisplayHeight());
             epoch = s_navigation_epoch.load();
             g_app->render(input);
+            if (s_fb_mtx) xSemaphoreGive(s_fb_mtx);
         }
         if (s_pull_menu && !s_settings && !s_image_shown) {
+            if (s_fb_mtx) xSemaphoreTake(s_fb_mtx, portMAX_DELAY);
             draw_pull_menu();
+            if (s_fb_mtx) xSemaphoreGive(s_fb_mtx);
         }
         present();
     }
@@ -2006,6 +2434,7 @@ static void set_page(bool settings)
     if (settings == s_settings) return;
     navigation_changed();
     s_settings = settings;
+    s_settings_atomic.store(settings, std::memory_order_release);
     s_mic_visible = false;   /* re-enable only after the face is drawn */
     s_face_active = !settings;
     if (!settings) settings_home();
@@ -2018,9 +2447,18 @@ static void handle_touch(void)
     static int16_t down_x, down_y;
     static int64_t down_us;
     static bool down;
+    struct TouchBusyGuard {
+        std::atomic<bool> &f;
+        explicit TouchBusyGuard(std::atomic<bool> &b) : f(b) { f.store(true, std::memory_order_release); }
+        ~TouchBusyGuard() { f.store(false, std::memory_order_release); }
+    } busy_guard(s_touch_processing);
     TouchEvent e;
     while (xQueueReceive(s_touch_q, &e, 0) == pdTRUE) {
-        if (e.epoch != s_navigation_epoch.load()) {
+        uint32_t nav_ep = s_navigation_epoch.load();
+        if (e.epoch != nav_ep) {
+            if (e.down) {
+                ESP_LOGW(TAG, "touch dropped ep=%u != nav=%u", (unsigned)e.epoch, (unsigned)nav_ep);
+            }
             down = false;
             continue;
         }
@@ -2067,6 +2505,10 @@ static void handle_touch(void)
         }
         if (notes_is_open()) {
             notes_touch(e.x, e.y, e.down, e.is_move, e.time_us);
+            continue;
+        }
+        if (quiz_is_open()) {
+            quiz_touch(e.x, e.y, e.down, e.is_move, e.time_us);
             continue;
         }
         if (pomodoro_is_open()) {
@@ -2120,8 +2562,8 @@ static void handle_touch(void)
                 for (int i = 0; i < 5; ++i) {
                     const Rect ir = pull_menu_item_rect(box, i, false);
                     if (down_x >= ir.x && down_x <= ir.x + ir.width && down_y >= ir.y && down_y <= ir.y + ir.height) {
-                        if (i == 0) { s_pull_menu = false; s_need_clean = true; }
-                        else if (i == 1) { s_pull_menu = false; apply_orientation(!s_landscape, true); }
+                        if (i == 0) { s_pull_menu = false; s_pull_sleep_sub = false; }
+                        else if (i == 1) { s_pull_menu = false; apply_orientation(!s_landscape.load(std::memory_order_acquire), true); }
                         else if (i == 2) { sticky_settings_set_buzzer_muted(!sticky_settings_buzzer_muted()); }
                         else if (i == 3) { s_pull_menu = false; taurus_chat_open_reader(); }
                         else { s_pull_sleep_sub = true; }
@@ -2142,15 +2584,20 @@ static void handle_touch(void)
                             /* 行事曆: deep-sleep desk calendar, NOT the Toolbox interactive calendar */
                             s_pull_menu = false; s_pull_sleep_sub = false;
                             s_sleep_override = 1;
+                            if (s_image_shown) image_hide();
                             muse_state_set_asleep(true);
                         } else if (i == 2) {
-                            /* 圖檔模式: enter sleep with saved photo / frame clock if available */
+                            /* 圖檔模式: enter sleep with 3-tier fallback wallpaper chain */
                             s_pull_menu = false; s_pull_sleep_sub = false;
-                            if (sticky_push_has_wallpaper()) {
+                            char wp_path[96] = {};
+                            if (sticky_push_get_fallback_wallpaper(wp_path, sizeof(wp_path))) {
                                 s_sleep_override = 2;
                                 muse_state_set_asleep(true);
                             } else {
-                                ESP_LOGI(TAG, "sleep photo mode requested but no sleep_art.g4 saved");
+                                ESP_LOGI(TAG, "sleep photo mode requested without any wallpaper; falling back to calendar");
+                                show_toast("尚無推圖，已切換為行事曆", 2000);
+                                s_sleep_override = 1;
+                                muse_state_set_asleep(true);
                             }
                         } else {
                             s_pull_sleep_sub = false;
@@ -2187,7 +2634,7 @@ static void handle_touch(void)
             if (s_image_shown) continue;
             if (!s_settings) {
                 if (dx > 0) { toolbox_open(); }
-                else if (dx < 0) { taurus_chat_open(); }
+                else if (dx < 0) { taurus_chat_open_reader(); }
             } else if (dx > 0 && !settings_typing() && !settings_back()) {
                 muse_ui_close_settings();
                 break;
@@ -2219,7 +2666,18 @@ static void ui_task(void *arg)
         /* Asleep, a button wakes Muse without telling this task: look again
          * every 200 ms (or 1000 ms in battery low-power standby on Sticky so the clock keeps ticking). */
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
-        TickType_t sleep_ticks = s_dark ? pdMS_TO_TICKS(s_paused ? 1000 : 200)
+        uint32_t sleep_ms = 200;
+        if (s_dark && s_paused) {
+            sleep_ms = 10000;
+            struct tm stm{};
+            if (muse_clock_local(&stm)) {
+                int to_min_ms = (60 - stm.tm_sec) * 1000 + 200;
+                if (to_min_ms > 500 && (uint32_t)to_min_ms < sleep_ms) {
+                    sleep_ms = (uint32_t)to_min_ms;
+                }
+            }
+        }
+        TickType_t sleep_ticks = s_dark ? pdMS_TO_TICKS(sleep_ms)
                                         : (s_paused ? portMAX_DELAY : wait);
         ulTaskNotifyTake(pdTRUE, sleep_ticks);
         if (s_paused && !s_dark) continue;
@@ -2229,6 +2687,42 @@ static void ui_task(void *arg)
 #endif
         float now = (float)esp_timer_get_time() / 1e6f;
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
+        {
+            int ore = s_pending_orient_req.exchange(-1, std::memory_order_acq_rel);
+            if (ore >= 0) {
+                bool persist = s_pending_orient_persist.exchange(false, std::memory_order_acq_rel);
+                apply_orientation(ore != 0, persist);
+                s_draw_now = true;
+            }
+            if (s_menu_key_q) {
+                muse_menu_key_t mk{};
+                while (xQueueReceive(s_menu_key_q, &mk, 0) == pdTRUE) {
+                    if (s_pocket_lock) {
+                        muse_eink_set_pocket_lock(false);
+                    } else if (s_settings) {
+                        settings_handle_key(mk == MUSE_MENU_UP);
+                    } else if (toolbox_is_open()) {
+                        toolbox_handle_key(mk == MUSE_MENU_UP);
+                    } else if (s_image_shown) {
+                        if (mk == MUSE_MENU_UP) {
+                            xSemaphoreTake(s_image_mutex, portMAX_DELAY);
+                            bool pinned = s_image_bits && sticky_push_pin_wallpaper_bits(s_image_bits, s_image_bits_w, s_image_bits_h, (int64_t)time(NULL));
+                            xSemaphoreGive(s_image_mutex);
+                            if (pinned) sticky_buzzer_beep_async(60);
+                        }
+                        image_hide();
+                        request_draw();
+                    } else if (taurus_chat_is_open()) {
+                        taurus_chat_handle_key(mk == MUSE_MENU_UP);
+                    } else if (mk == MUSE_MENU_UP) {
+                        taurus_chat_open_reader();
+                    } else if (mk == MUSE_MENU_DOWN && sticky_push_has_wallpaper()) {
+                        muse_eink_show_saved_g4("/storage/sleep_art/sleep_art.g4");
+                    }
+                }
+            }
+            taurus_chat_apply_ext_queue_on_ui();
+        }
         taurus_chat_init_ext_sync();
         if (!s_dark && muse_wifi_connected()) {
             muse_hatch_passive_sync(true);
@@ -2244,10 +2738,11 @@ static void ui_task(void *arg)
         static int s_standby_last_min = -1;
         static uint16_t s_standby_ticks = 0;
         static bool s_pause_charge_for_ds = false;
+        static int64_t s_last_care_us = 0;
 #endif
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
         const bool sticky_app_open = toolbox_is_open() || games_is_open() || stocks_is_open() || ha_is_open() || tuner_is_open() ||
-                                     weather_is_open() || notes_is_open() || pomodoro_is_open() || calendar_is_open() ||
+                                     weather_is_open() || notes_is_open() || pomodoro_is_open() || quiz_is_open() || calendar_is_open() ||
                                      taurus_chat_is_open();
         if (pomodoro_is_open() && pomodoro_is_running()) {
             muse_state_poke();
@@ -2257,20 +2752,83 @@ static void ui_task(void *arg)
         bool asleep = muse_state_asleep();
         if (asleep && !s_dark) {
             s_dark = true;
+            if (s_touch_q) xQueueReset(s_touch_q);
             muse_hatch_passive_sync(false);
             muse_link_prompt_hidden();   /* a setup prompt on a sleeping screen isn't on show: it arms again once awake */
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
             sticky_touch_power_suspend(); /* Shared GT911 power-down (INT/RST low before rail off) */
+            s_pull_menu = false;
+            s_pull_sleep_sub = false;
+            if (s_settings) set_page(false); /* Close Settings (e.g. "立即休眠") so sleep screen renders */
             s_standby_since_us = esp_timer_get_time();
             s_standby_ticks = 0;
+            s_last_care_us = 0; /* Update DFS/PM tier immediately on sleep entry */
             { float tc = 0.0f, rh = 0.0f; if (sticky_sht40_get_cached(&tc, &rh, true)) sticky_sensors_record(tc, rh); }
             read_face(now);
             s_standby_last_min = s_face.clock_snap.valid ? (int)s_face.clock_snap.min : -1;
             s_drawn = s_face;
             const int eff_ds_style = (s_sleep_override >= 0) ? s_sleep_override : (int)sticky_get_ds_style();
-            if ((eff_ds_style == 2 || eff_ds_style == 3) && sticky_push_has_wallpaper()) {
-                muse_eink_show_saved_g4("/storage/sleep_art/sleep_art.g4");
-                continue;
+            char wp_path[96] = {};
+            if ((eff_ds_style == 2 || eff_ds_style == 3) &&
+                sticky_push_get_fallback_wallpaper(wp_path, sizeof(wp_path))) {
+                ESP_LOGI(TAG, "sleep wallpaper selected: %s", wp_path);
+                if (show_saved_g4_impl(wp_path, false)) {
+                    xSemaphoreTake(s_image_mutex, portMAX_DELAY);
+                    if (s_image_new && s_image_bits) {
+                        s_image_new = false;
+                        s_mic_visible = false;
+                        if (!s_image_shown) navigation_changed();
+                        s_image_shown = true;
+                        s_need_clean = true;
+                    }
+                    xSemaphoreGive(s_image_mutex);
+                    if (present_image()) {
+                        if (eff_ds_style == 2 && s_target) {
+                            muse_photo_clock::PhotoClockConfig pcfg{};
+                            pcfg.style = 1; /* Minimal digital clock card */
+                            pcfg.cxPct = 50;
+                            pcfg.cyPct = 78;
+                            pcfg.sizePct = 60;
+                            const bool land = s_landscape.load(std::memory_order_acquire);
+                            const auto lo = muse_photo_clock::computeLayout(pcfg, land, g_w, g_h);
+                            Rect card{
+                                (int16_t)lo.cardX,
+                                (int16_t)lo.cardY,
+                                (int16_t)lo.cardW,
+                                (int16_t)lo.cardH,
+                            };
+                            if (card.width > 40 && card.height > 40 && s_face.clock_snap.valid) {
+                                s_target->fill(card, Paint::solid(Color::White));
+                                s_target->stroke(card, Paint::solid(Color::Black), 2);
+                                char clk_buf[16];
+                                int dh = s_face.clock_snap.hour;
+                                if (!s_face.clock_snap.is_24h) {
+                                    dh %= 12;
+                                    if (dh == 0) dh = 12;
+                                }
+                                snprintf(clk_buf, sizeof(clk_buf), "%02d:%02d", dh, (int)s_face.clock_snap.min);
+                                const int cxc = card.x + card.width / 2;
+                                draw_text_centered(cxc, card.y + 12, FONT_M84, clk_buf, Color::Black, 2);
+                                char meta_buf[40];
+                                snprintf(meta_buf, sizeof(meta_buf), "%02u/%02u  %d%%",
+                                         (unsigned)s_face.clock_snap.month,
+                                         (unsigned)s_face.clock_snap.mday,
+                                         (int)s_face.clock_snap.batt_pct);
+                                draw_text_centered(cxc, card.y + card.height - 28, FONT_M16, meta_buf, Color::Black);
+                                s_display.setCustomLUT(false);
+                                s_display.displayBuffer(EInkDisplay::FAST_REFRESH, true);
+                            }
+                        }
+                        s_draw_now = false;
+                        continue;
+                    }
+                    /* Orientation mismatch or present failed: fall back to sleep clock */
+                    image_hide();
+                }
+            }
+            if (eff_ds_style == 1) {
+                s_face.ds_sleeping_banner = true;
+                s_drawn = s_face;
             }
             if (s_image_shown || taurus_chat_has_active_push()) {
                 ESP_LOGI(TAG, "redraw: suppressed on sleep entry (img=%d push=%d)",
@@ -2286,10 +2844,13 @@ static void ui_task(void *arg)
         if (!asleep && s_dark) {
             s_dark = false;
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
+            muse_sd_worker_resume();
             sticky_touch_power_resume(); /* Shared GT911 rail-on + INT/RST reset + 250ms settle + I2C probe */
+            if (s_touch_task) xTaskNotifyGive(s_touch_task);
             s_face.ds_sleeping_banner = false;
             s_standby_since_us = 0;
             s_sleep_override = -1;
+            s_last_care_us = 0; /* Update DFS/PM tier immediately on wake */
             if (s_image_shown || taurus_chat_has_active_push()) {
                 ESP_LOGI(TAG, "redraw: suppressed on wake (img=%d push=%d)",
                          (int)s_image_shown.load(), (int)taurus_chat_has_active_push());
@@ -2308,22 +2869,106 @@ static void ui_task(void *arg)
             s_draw_now = true;
 #endif
         }
+#if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
+        if (s_clear_home_req.exchange(false)) {
+            if (s_image_shown) image_hide();
+            s_pull_menu = false;
+            s_pull_sleep_sub = false;
+            if (s_settings) set_page(false);
+            if (taurus_chat_is_open()) taurus_chat_close();
+            if (toolbox_is_open()) toolbox_close();
+            if (games_is_open()) games_close();
+            if (stocks_is_open()) stocks_close();
+            if (ha_is_open()) ha_close();
+            if (tuner_is_open()) tuner_close();
+            if (weather_is_open()) weather_close();
+            if (notes_is_open()) notes_close();
+            if (quiz_is_open()) quiz_close();
+            if (pomodoro_is_open()) pomodoro_close();
+            if (calendar_is_open()) calendar_close();
+            s_need_clean = true;
+            s_draw_now = true;
+        }
+        {
+            static sticky_battery_care::State s_batt_care{};
+            int64_t now_us = esp_timer_get_time();
+            if (s_last_care_us == 0 || (now_us - s_last_care_us) >= 10000000LL) {
+                s_last_care_us = now_us;
+                muse_power_t pw = muse_state_power();
+                {
+                    static int s_last_tier = -1; /* 0=Batt-Eco, 1=Batt-Active, 2=USB-Idle, 3=USB-Burst */
+                    float idle_s = muse_state_idle_secs();
+                    bool ui_active = !s_dark && ((idle_s < 60.0f) || taurus_chat_is_open() || games_is_open());
+                    int tier = pw.usb ? (ui_active ? 3 : 2) : (ui_active ? 1 : 0);
+
+                    if (tier != s_last_tier) {
+                        s_last_tier = tier;
+                        /* Single-owner PM/DFS management lives in muse_input.c so Stage 1 light sleep
+                         * and CPU retention never fight esp_pm_configure(). */
+                        muse_input_set_pm_tier(tier);
+                        if (!games_is_open()) {
+                            esp_wifi_set_ps(tier == 3 ? WIFI_PS_NONE : WIFI_PS_MIN_MODEM);
+                        }
+                        ::sticky_set_power_tier_idx(tier);
+                        ESP_LOGI(TAG, "power tier -> %s (WiFi PS=%s)",
+                                 muse_eink_power_tier_name(), tier == 3 ? "NONE" : "MIN_MODEM");
+                    }
+                }
+                bool has_pct = (pw.battery_pct >= 0);
+                uint16_t pct = has_pct ? (uint16_t)pw.battery_pct : 0u;
+                float temp_c = pw.has_temp ? (float)pw.temp_c : NAN;
+                time_t ep = time(NULL);
+                sticky_battery_care::update(s_batt_care, pw.usb, has_pct, pct, temp_c,
+                                            ep > 1700000000 ? (uint32_t)ep : 0u, pw.charge_done);
+                s_pause_charge_for_ds = (s_batt_care.chgPausedByCare || s_batt_care.thermalPaused);
+                {
+                    int bc_idx = 0;
+                    if (pw.usb) {
+                        if (s_batt_care.thermalPaused) bc_idx = 1;
+                        else if (s_batt_care.chgPausedByCare) bc_idx = 2;
+                        else if (s_batt_care.chgBoost100Once) bc_idx = 3;
+                        else bc_idx = 4;
+                    }
+                    ::sticky_set_batt_care_idx(bc_idx);
+                }
+                /* In standby (s_dark), SHT40 is sampled on screen redraw or every 5 min in the standby block below. */
+                if (!s_dark) {
+                    float tc = 0.0f, rh = 0.0f;
+                    if (sticky_sht40_get_cached(&tc, &rh, true)) sticky_sensors_record(tc, rh);
+                }
+            }
+        }
+#endif
         if (s_dark) {
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
+            static int64_t s_sb_wx_wait_until_us = 0;
             struct tm ltm{};
             if (muse_clock_local(&ltm) && ltm.tm_min != s_standby_last_min) {
                 s_standby_last_min = ltm.tm_min;
                 s_standby_ticks++;
-                sticky_sht40_get_cached(NULL, NULL, true);
                 muse_power_t pw_ds = muse_state_power();
                 int64_t idle_sec = (esp_timer_get_time() - s_standby_since_us) / 1000000LL;
                 uint8_t ds_mode = sticky_get_ds_mode();
                 bool is_night = (ltm.tm_hour >= 23 || ltm.tm_hour < 7);
-                int64_t ds_thresh_sec = (ds_mode == 2) ? 180LL : (is_night ? 300LL : 600LL);
+                int64_t ds_thresh_sec = (ds_mode == 2) ? 180LL : 300LL;
+                bool mode_allows_ds = (ds_mode == 2) || (ds_mode == 0 && is_night);
                 const bool hold_static = sticky_app_open || s_image_shown || taurus_chat_has_active_push();
                 const bool push_idle_ds = taurus_chat_has_active_push() && (idle_sec >= ds_thresh_sec * 2);
                 const bool subapp_idle_ds = sticky_app_open && (idle_sec >= ds_thresh_sec * 2);
-                bool allow_ds = (ds_mode != 1) && !pw_ds.usb && (!sticky_app_open || subapp_idle_ds) && (!taurus_chat_has_active_push() || push_idle_ds);
+                bool allow_ds = mode_allows_ds && !pw_ds.usb && (!sticky_app_open || subapp_idle_ds) && (!taurus_chat_has_active_push() || push_idle_ds);
+                const int eff_sb_style = (s_sleep_override >= 0) ? s_sleep_override : (int)sticky_get_ds_style();
+                const bool sb_hourly_roman = (eff_sb_style == 1) && (sticky_get_ds_clock_cadence() == 0);
+                const bool sb_will_draw = (allow_ds && idle_sec >= ds_thresh_sec && !s_image_shown) ||
+                                          (!hold_static && (!sb_hourly_roman || ltm.tm_min == 0));
+                if (sb_will_draw || (ltm.tm_min % 5 == 0)) {
+                    float tc = 0.0f, rh = 0.0f;
+                    if (sticky_sht40_get_cached(&tc, &rh, true)) sticky_sensors_record(tc, rh);
+                }
+                if (ltm.tm_min == 0) {
+                    /* Trigger hourly outdoor weather fetch while Wi-Fi is still up in Stage 1 standby. */
+                    (void)weather_tick();
+                    s_sb_wx_wait_until_us = esp_timer_get_time() + 60000000LL;
+                }
 
                 if (allow_ds && idle_sec >= ds_thresh_sec) {
                     sticky_ds_clock_set_hold_image(s_image_shown.load());
@@ -2332,8 +2977,11 @@ static void ui_task(void *arg)
                         ESP_LOGI(TAG, "standby: keeping pushed image into deep sleep (zero refresh)");
                         s_display.deepSleep();
                     } else {
-                        /* Transition to Stage 2: Deep Sleep Clock */
+                        /* Transition to Stage 2: Deep Sleep Clock (root_screen prioritizes ds_sleeping_banner) */
                         ESP_LOGI(TAG, "redraw: reason=deep_sleep_clock");
+                        s_pull_menu = false;
+                        s_pull_sleep_sub = false;
+                        if (s_settings) set_page(false);
                         read_face(now);
                         s_face.ds_sleeping_banner = true;
                         s_drawn = s_face;
@@ -2341,33 +2989,117 @@ static void ui_task(void *arg)
                             s_board_rendering->set_interactive(true);
                         }
                         s_need_clean = true;
+                        int64_t ds_t0 = esp_timer_get_time();
+                        muse_input_set_pm_tier(1);
                         draw(InputSnapshot{});
+                        muse_input_set_pm_tier(0);
+                        int64_t ds_dt_ms = (esp_timer_get_time() - ds_t0) / 1000LL;
+                        if (ds_dt_ms < 200) {
+                            /* Guard against BUSY 20ms grace early return leaving half-drawn/inverted pixels */
+                            ESP_LOGW(TAG, "deep_sleep_clock full refresh too fast (%lld ms); retrying once", (long long)ds_dt_ms);
+                            vTaskDelay(pdMS_TO_TICKS(100));
+                            s_need_clean = true;
+                            draw(InputSnapshot{});
+                        }
+                        /* Allow panel boost/charge-pump settle before power-off and GPIO47 rail cut */
+                        vTaskDelay(pdMS_TO_TICKS(150));
                         s_display.deepSleep();
+                        vTaskDelay(pdMS_TO_TICKS(50));
                     }
                     int64_t ums = 0;
                     int16_t off_min = 480;
                     uint8_t cflags = 1;
                     muse_clock_get(&ums, &off_min, &cflags);
-                    sticky_enter_deep_sleep_clock(off_min, (cflags & 1) != 0, s_pause_charge_for_ds,
-                                                  &s_face.clock_snap, 0, ltm.tm_sec);
-                } else if (!hold_static) {
-                    /* Stage 1: Light Standby per-minute fast partial refresh (skipped while holding pushed image / push card / App) */
-                    ESP_LOGI(TAG, "redraw: reason=standby_min_tick");
-                    read_face(now);
-                    s_face.ds_sleeping_banner = false;
-                    s_drawn = s_face;
-                    if (s_board_rendering && s_board_rendering->set_interactive) {
-                        s_board_rendering->set_interactive(true);
+                    taurus_chat_flush_dirty_now();
+                    struct tm ltm_ds{};
+                    int ds_cur_sec = ltm.tm_sec;
+                    sticky_clock_snap_t ds_snap = s_face.clock_snap;
+                    if (muse_clock_local(&ltm_ds)) {
+                        ds_snap.valid = 1;
+                        ds_snap.hour = (uint8_t)ltm_ds.tm_hour;
+                        ds_snap.min = (uint8_t)ltm_ds.tm_min;
+                        ds_snap.month = (uint8_t)(ltm_ds.tm_mon + 1);
+                        ds_snap.mday = (uint8_t)ltm_ds.tm_mday;
+                        ds_snap.wday = (uint8_t)ltm_ds.tm_wday;
+                        ds_cur_sec = ltm_ds.tm_sec;
                     }
-                    s_need_clean = (ltm.tm_min == 0 || s_standby_ticks >= 15);
-                    if (s_need_clean) s_standby_ticks = 0;
-                    draw(InputSnapshot{});
+                    if (!sticky_enter_deep_sleep_clock_ex(off_min, (cflags & 1) != 0, s_pause_charge_for_ds,
+                                                          &ds_snap, 0, ds_cur_sec, 0)) {
+                        /* USB VBUS appeared before entering deep sleep: wake cleanly. */
+                        muse_sd_worker_resume();
+                        s_face.ds_sleeping_banner = false;
+                        muse_state_set_asleep(false);
+                        s_last_care_us = 0;
+                        s_need_clean = true;
+                        s_draw_now = true;
+                    }
+                } else if (!hold_static || ((s_sleep_override >= 0 ? s_sleep_override : (int)sticky_get_ds_style()) == 2)) {
+                    /* Stage 1: In hourly Roman calendar mode (ds_style==1, cadence==0), skip mid-hour redraws
+                     * and only refresh cleanly at the top of the hour (tm_min == 0). */
+
+                    if (!sb_hourly_roman || ltm.tm_min == 0) {
+                        const bool hold_ls = !pw_ds.usb;
+                        const bool clean_req = (ltm.tm_min == 0 || s_standby_ticks >= 15);
+                        read_face(now);
+                        s_face.ds_sleeping_banner = (eff_sb_style == 1);
+                        s_drawn = s_face;
+                        if (s_board_rendering && s_board_rendering->set_interactive) {
+                            s_board_rendering->set_interactive(true);
+                        }
+                        s_need_clean = clean_req;
+                        if (s_need_clean) s_standby_ticks = 0;
+                        int64_t sb_t0 = esp_timer_get_time();
+                        if (hold_ls) muse_input_set_pm_tier(1);
+                        draw(InputSnapshot{});
+                        if (hold_ls) muse_input_set_pm_tier(0);
+                        int64_t sb_dt_ms = (esp_timer_get_time() - sb_t0) / 1000LL;
+                        ESP_LOGI(TAG, "redraw: reason=%s %02d:%02d clean=%d usb=%d hold_ls=%d dt=%lldms",
+                                 sb_hourly_roman ? "standby_hour_tick" : "standby_min_tick",
+                                 ltm.tm_hour, ltm.tm_min, (int)clean_req, (int)pw_ds.usb, (int)hold_ls,
+                                 (long long)sb_dt_ms);
+                    }
+                } else {
+                    ESP_LOGI(TAG, "standby_min_tick skipped %02d:%02d (app=%d img=%d push=%d style=%d)",
+                             ltm.tm_hour, ltm.tm_min, (int)sticky_app_open,
+                             (int)s_image_shown.load(), (int)taurus_chat_has_active_push(), eff_sb_style);
                 }
                 if (pw_ds.usb || ltm.tm_min == 0) {
-                    sticky_push_sync_to_sd(false);
+                    muse_sd_worker_post_sync(false);
+                }
+            }
+            {
+                static int64_t s_sb_wx_poll_us = 0;
+                const int64_t sb_now_us = esp_timer_get_time();
+                if (s_sb_wx_wait_until_us > 0 && sb_now_us >= s_sb_wx_wait_until_us) {
+                    s_sb_wx_wait_until_us = 0;
+                } else if (s_sb_wx_wait_until_us > 0 && (sb_now_us - s_sb_wx_poll_us) >= 2000000LL) {
+                    s_sb_wx_poll_us = sb_now_us;
+                    if (weather_tick()) {
+                        s_sb_wx_wait_until_us = 0;
+                        if (!sticky_app_open && !s_image_shown && !taurus_chat_has_active_push()) {
+                            ESP_LOGI(TAG, "redraw: reason=standby_weather_ready");
+                            read_face(now);
+                            const int st = (s_sleep_override >= 0) ? s_sleep_override : (int)sticky_get_ds_style();
+                            s_face.ds_sleeping_banner = (st == 1);
+                            s_drawn = s_face;
+                            if (s_board_rendering && s_board_rendering->set_interactive) {
+                                s_board_rendering->set_interactive(true);
+                            }
+                            s_need_clean = true;
+                            muse_power_t pw_wx = muse_state_power();
+                            const bool hold_ls_wx = !pw_wx.usb;
+                            if (hold_ls_wx) muse_input_set_pm_tier(1);
+                            draw(InputSnapshot{});
+                            if (hold_ls_wx) muse_input_set_pm_tier(0);
+                        }
+                    }
                 }
             }
 #endif
+            if (s_toast_msg[0] && esp_timer_get_time() >= s_toast_until_us) {
+                s_toast_msg[0] = '\0';
+                s_toast_until_us = 0;
+            }
             continue;
         }
 
@@ -2400,88 +3132,9 @@ static void ui_task(void *arg)
             if (settings_tick()) s_draw_now = true;
         }
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
-        {
-            static sticky_battery_care::State s_batt_care{};
-            static int64_t s_last_care_us = 0;
-            int64_t now_us = esp_timer_get_time();
-            if (s_last_care_us == 0 || (now_us - s_last_care_us) >= 10000000LL) {
-                s_last_care_us = now_us;
-                muse_power_t pw = muse_state_power();
-                {
-                    static int s_last_usb_pm = -1;
-                    static int s_last_tier = -1; /* 0=Batt-Eco, 1=Batt-Active, 2=USB-Idle, 3=USB-Burst */
-#if CONFIG_PM_ENABLE
-                    static esp_pm_lock_handle_t s_cpu_max_lock = nullptr;
-                    static esp_pm_lock_handle_t s_no_ls_lock = nullptr;
-                    static bool s_cpu_lock_held = false;
-                    static bool s_no_ls_held = false;
-                    if (!s_cpu_max_lock) esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "usb_burst", &s_cpu_max_lock);
-                    if (!s_no_ls_lock) esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "ui_active", &s_no_ls_lock);
-#endif
-                    int cur_usb = pw.usb ? 1 : 0;
-                    float idle_s = muse_state_idle_secs();
-                    bool ui_active = !s_dark && ((idle_s < 60.0f) || taurus_chat_is_open() || games_is_open());
-                    int tier = pw.usb ? (ui_active ? 3 : 2) : (ui_active ? 1 : 0);
-
-                    if (cur_usb != s_last_usb_pm) {
-                        s_last_usb_pm = cur_usb;
-#if CONFIG_PM_ENABLE
-                        esp_pm_config_t pm_cfg = {};
-                        pm_cfg.max_freq_mhz = pw.usb ? 240 : 160;
-                        pm_cfg.min_freq_mhz = pw.usb ? 80 : 40;
-                        pm_cfg.light_sleep_enable = !pw.usb;
-                        esp_pm_configure(&pm_cfg);
-#endif
-                    }
-                    if (tier != s_last_tier) {
-                        s_last_tier = tier;
-#if CONFIG_PM_ENABLE
-                        bool want_cpu_max = (tier == 3);
-                        bool want_no_ls = (tier >= 1);
-                        if (want_cpu_max && !s_cpu_lock_held && s_cpu_max_lock) {
-                            esp_pm_lock_acquire(s_cpu_max_lock);
-                            s_cpu_lock_held = true;
-                        } else if (!want_cpu_max && s_cpu_lock_held && s_cpu_max_lock) {
-                            esp_pm_lock_release(s_cpu_max_lock);
-                            s_cpu_lock_held = false;
-                        }
-                        if (want_no_ls && !s_no_ls_held && s_no_ls_lock) {
-                            esp_pm_lock_acquire(s_no_ls_lock);
-                            s_no_ls_held = true;
-                        } else if (!want_no_ls && s_no_ls_held && s_no_ls_lock) {
-                            esp_pm_lock_release(s_no_ls_lock);
-                            s_no_ls_held = false;
-                        }
-#endif
-                        if (!games_is_open()) {
-                            esp_wifi_set_ps(tier == 3 ? WIFI_PS_NONE : WIFI_PS_MIN_MODEM);
-                        }
-                        ::sticky_set_power_tier_idx(tier);
-                        ESP_LOGI(TAG, "power tier -> %s (WiFi PS=%s)",
-                                 muse_eink_power_tier_name(), tier == 3 ? "NONE" : "MIN_MODEM");
-                    }
-                }
-                bool has_pct = (pw.battery_pct >= 0);
-                uint16_t pct = has_pct ? (uint16_t)pw.battery_pct : 0u;
-                float temp_c = pw.has_temp ? (float)pw.temp_c : NAN;
-                time_t ep = time(NULL);
-                sticky_battery_care::update(s_batt_care, pw.usb, has_pct, pct, temp_c,
-                                            ep > 1700000000 ? (uint32_t)ep : 0u, pw.charge_done);
-                s_pause_charge_for_ds = (s_batt_care.chgPausedByCare || s_batt_care.thermalPaused);
-                {
-                    int bc_idx = 0;
-                    if (pw.usb) {
-                        if (s_batt_care.thermalPaused) bc_idx = 1;
-                        else if (s_batt_care.chgPausedByCare) bc_idx = 2;
-                        else if (s_batt_care.chgBoost100Once) bc_idx = 3;
-                        else bc_idx = 4;
-                    }
-                    ::sticky_set_batt_care_idx(bc_idx);
-                }
-                { float tc = 0.0f, rh = 0.0f; if (sticky_sht40_get_cached(&tc, &rh, true)) sticky_sensors_record(tc, rh); }
-            }
-        }
         if (muse_eink_taurus_consume_push_open()) {
+            s_pull_menu = false;
+            s_pull_sleep_sub = false;
             if (s_image_shown) image_hide();
             if (s_settings) set_page(false);
             if (!taurus_chat_is_open()) taurus_chat_open_reader();
@@ -2490,27 +3143,60 @@ static void ui_task(void *arg)
         if (muse_eink_taurus_flush_pending() &&
             !s_settings && !s_image_shown && !taurus_chat_is_open() &&
             !toolbox_is_open() && !games_is_open() && !stocks_is_open() && !ha_is_open() && !tuner_is_open() &&
-            !weather_is_open() && !notes_is_open() && !pomodoro_is_open() &&
+            !weather_is_open() && !notes_is_open() && !pomodoro_is_open() && !quiz_is_open() &&
             !calendar_is_open()) {
+            s_pull_menu = false;
+            s_pull_sleep_sub = false;
             taurus_chat_open_reader();
+        }
+        if (quiz_is_open() && s_pull_menu) {
+            s_pull_menu = false;
+            s_pull_sleep_sub = false;
         }
         {
             muse_power_t pw_sync = muse_state_power();
             if (pw_sync.usb && !s_image_shown) {
-                sticky_push_sync_to_sd(false);
+                muse_sd_worker_post_sync(false);
             }
+        }
+        if (s_toast_msg[0] && esp_timer_get_time() >= s_toast_until_us) {
+            s_toast_msg[0] = '\0';
+            s_toast_until_us = 0;
+            s_draw_now = true;
         }
         if (toolbox_is_open() && toolbox_tick()) s_draw_now = true;
         if (games_is_open() && games_tick()) s_draw_now = true;
         if (stocks_is_open() && stocks_tick()) s_draw_now = true;
         if (ha_is_open() && ha_tick()) s_draw_now = true;
         if (tuner_is_open() && tuner_tick()) s_draw_now = true;
-        if (weather_is_open() && weather_tick()) s_draw_now = true;
+        weather_flush_pending_saves();
+        {
+            static int64_t s_last_bg_wx_tick_us = 0;
+            const int64_t wx_now_us = esp_timer_get_time();
+            const bool wx_open = weather_is_open();
+            /* Local RAM check every 60 s when closed; actual HTTP fetch is hourly (3600 s) in weather_tick(). */
+            if (wx_open || s_last_bg_wx_tick_us == 0 || (wx_now_us - s_last_bg_wx_tick_us) >= 60000000LL) {
+                s_last_bg_wx_tick_us = wx_now_us;
+                if (weather_tick() && (wx_open || (!sticky_app_open && !s_dark))) s_draw_now = true;
+            }
+        }
         if (notes_is_open() && notes_tick()) s_draw_now = true;
-        if (pomodoro_is_open() && pomodoro_tick()) s_draw_now = true;
+        if (quiz_is_open() && quiz_tick()) s_draw_now = true;
+        if (pomodoro_tick() && pomodoro_is_open()) s_draw_now = true;
         if (calendar_is_open() && calendar_tick()) s_draw_now = true;
+        taurus_chat_flush_dirty_if_due();
         if (taurus_chat_is_open() && taurus_chat_tick()) s_draw_now = true;
-        muse_eink_slideshow_poll();
+        if (!s_settings && !sticky_app_open) {
+            muse_eink_slideshow_poll();
+        }
+        /* Publish live UI flags atomically for touch_task / inject_touch */
+        {
+            const bool chat_hw = taurus_chat_in_handwriting();
+            const bool notes_hw = notes_in_handwriting();
+            s_in_ink_atomic.store(chat_hw || notes_hw, std::memory_order_release);
+            s_in_notes_ink_atomic.store(notes_hw, std::memory_order_release);
+            s_want_hold_atomic.store(taurus_chat_want_hold_tick(), std::memory_order_release);
+        }
 #endif
 
         /* Muse moves a frame per frame_ms while the face shows. */
@@ -2527,14 +3213,24 @@ static void ui_task(void *arg)
         }
         if (frame_due) {
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
-            const TickType_t dyn_frame = pdMS_TO_TICKS(s_face.mode == MUSE_MODE_IDLE ? 15000 : 450);
+            uint32_t dyn_ms = (s_face.mode == MUSE_MODE_IDLE ? 15000u : 450u);
+            if (s_dark) {
+                dyn_ms = 15000u;
+            } else if (tuner_is_open() || games_is_open()) {
+                dyn_ms = 60u;
+            } else if (toolbox_is_open() || pomodoro_is_open() || weather_is_open() || ha_is_open() ||
+                       stocks_is_open() || taurus_chat_is_open() || quiz_is_open() ||
+                       notes_is_open() || calendar_is_open()) {
+                dyn_ms = 250u;
+            }
+            const TickType_t dyn_frame = pdMS_TO_TICKS(dyn_ms);
             next_frame = xTaskGetTickCount() + dyn_frame;
 #else
             next_frame = xTaskGetTickCount() + frame;
 #endif
             if (!s_settings && !s_image_shown
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
-                && !taurus_chat_is_open() && !toolbox_is_open() && !games_is_open() && !stocks_is_open() && !ha_is_open() && !tuner_is_open() && !weather_is_open() && !notes_is_open() && !pomodoro_is_open() && !calendar_is_open()
+                && !taurus_chat_is_open() && !toolbox_is_open() && !games_is_open() && !stocks_is_open() && !ha_is_open() && !tuner_is_open() && !weather_is_open() && !notes_is_open() && !pomodoro_is_open() && !quiz_is_open() && !calendar_is_open()
 #endif
                ) {
                 float mode_t;
@@ -2701,7 +3397,7 @@ void draw_wifi_badge(int cx, int cy, int r, WifiBadgeState st, Color color)
     }
 }
 
-void draw_weather_icon(int cx, int cy, int r, const char *summary, Color color)
+static void draw_weather_icon_ex(int cx, int cy, int r, const char *summary, Color color, bool is_night)
 {
     if (!s_target) return;
     Paint ink = Paint::solid(color);
@@ -2724,20 +3420,17 @@ void draw_weather_icon(int cx, int cy, int r, const char *summary, Color color)
     const int h = (r * 3) / 2;
 
     if (strstr(s, "雷")) {
-        /* Thunderstorm: cloud + zigzag lightning bolt */
         draw_cloud_shape(cx, cy - 4, w, h - 4, ink);
         draw_line_b(cx + 1, cy + 2, cx - 3, cy + 8, ink);
         draw_line_b(cx - 3, cy + 8, cx + 2, cy + 8, ink);
         draw_line_b(cx + 2, cy + 8, cx - 2, cy + r, ink);
     } else if (strstr(s, "大雨") || strstr(s, "豪雨")) {
-        /* Heavy rain: cloud + 4 thick slanted streaks */
         draw_cloud_shape(cx, cy - 4, w, h - 4, ink);
         for (int i = -1; i <= 2; ++i) {
             int rx = cx + i * 6 - 3;
             draw_line_b(rx, cy + 3, rx - 3, cy + r, ink);
         }
     } else if (strstr(s, "毛毛雨") || strstr(s, "小雨")) {
-        /* Drizzle: cloud + 3 light dots */
         draw_cloud_shape(cx, cy - 4, w, h - 4, ink);
         for (int i = -1; i <= 1; ++i) {
             int rx = cx + i * 6;
@@ -2745,14 +3438,12 @@ void draw_weather_icon(int cx, int cy, int r, const char *summary, Color color)
             s_target->fill(Rect{(int16_t)(rx - 3), (int16_t)(cy + 11), 2, 2}, ink);
         }
     } else if (strstr(s, "雨")) {
-        /* Rain / shower: cloud + 3 medium slanted drops */
         draw_cloud_shape(cx, cy - 4, w, h - 4, ink);
         for (int i = -1; i <= 1; ++i) {
             int rx = cx + i * 7;
             draw_line_b(rx, cy + 4, rx - 2, cy + r - 2, ink);
         }
     } else if (strstr(s, "雪")) {
-        /* Snow: cloud + 3 cross flakes */
         draw_cloud_shape(cx, cy - 4, w, h - 4, ink);
         for (int i = -1; i <= 1; ++i) {
             int rx = cx + i * 7;
@@ -2761,48 +3452,73 @@ void draw_weather_icon(int cx, int cy, int r, const char *summary, Color color)
             s_target->fill(Rect{(int16_t)rx, (int16_t)(ry - 2), 1, 5}, ink);
         }
     } else if (strstr(s, "霧")) {
-        /* Fog: 3 crisp horizontal bars */
         for (int i = -1; i <= 1; ++i) {
             int y = cy + i * 5;
             int lw = (i == 0) ? w : (w - 6);
             s_target->fill(Rect{(int16_t)(cx - lw / 2), (int16_t)y, (int16_t)lw, 2}, ink);
         }
     } else if (strstr(s, "多雲") || strstr(s, "時晴")) {
-        /* Partly cloudy: peeking sun disk + foreground cloud */
         int sx = cx + r / 2 - 2, sy = cy - r / 2 + 2;
-        s_target->stroke(Rect{(int16_t)(sx - 5), (int16_t)(sy - 5), 10, 10}, ink, 2, 5);
-        s_target->fill(Rect{(int16_t)sx, (int16_t)(sy - 8), 2, 3}, ink);
-        s_target->fill(Rect{(int16_t)(sx + 6), (int16_t)sy, 3, 2}, ink);
+        if (is_night) {
+            for (int dy = -5; dy <= 5; ++dy) {
+                for (int dx = -5; dx <= 5; ++dx) {
+                    if (dx * dx + dy * dy <= 25 && (dx - 3) * (dx - 3) + (dy + 2) * (dy + 2) >= 20)
+                        s_target->fill(Rect{(int16_t)(sx + dx), (int16_t)(sy + dy), 1, 1}, ink);
+                }
+            }
+        } else {
+            s_target->stroke(Rect{(int16_t)(sx - 5), (int16_t)(sy - 5), 10, 10}, ink, 2, 5);
+            s_target->fill(Rect{(int16_t)sx, (int16_t)(sy - 8), 2, 3}, ink);
+            s_target->fill(Rect{(int16_t)(sx + 6), (int16_t)sy, 3, 2}, ink);
+        }
         draw_cloud_shape(cx - 2, cy + 2, w - 2, h - 4, ink);
     } else if (strstr(s, "陰")) {
-        /* Overcast: double stacked cloud */
         draw_cloud_shape(cx + 3, cy - 3, w - 6, h - 6, ink);
         draw_cloud_shape(cx - 2, cy + 3, w - 2, h - 6, ink);
     } else if (strstr(s, "晴")) {
-        /* Sunny: crisp sun + 8 rays */
-        int sr = std::max(4, r / 2);
-        s_target->stroke(Rect{(int16_t)(cx - sr), (int16_t)(cy - sr), (int16_t)(sr * 2), (int16_t)(sr * 2)}, ink, 2, sr);
-        s_target->fill(Rect{(int16_t)(cx - 1), (int16_t)(cy - r), 2, 4}, ink);
-        s_target->fill(Rect{(int16_t)(cx - 1), (int16_t)(cy + r - 3), 2, 4}, ink);
-        s_target->fill(Rect{(int16_t)(cx - r), (int16_t)(cy - 1), 4, 2}, ink);
-        s_target->fill(Rect{(int16_t)(cx + r - 3), (int16_t)(cy - 1), 4, 2}, ink);
-        int d = (r * 7) / 10;
-        draw_line_b(cx - d, cy - d, cx - d + 2, cy - d + 2, ink);
-        draw_line_b(cx + d, cy - d, cx + d - 2, cy - d + 2, ink);
-        draw_line_b(cx - d, cy + d, cx - d + 2, cy + d - 2, ink);
-        draw_line_b(cx + d, cy + d, cx + d - 2, cy + d - 2, ink);
+        if (is_night) {
+            /* Clear night: crisp crescent moon + two small stars (NEW-UX-1) */
+            const int mr = std::max(6, (r * 3) / 4);
+            for (int dy = -mr; dy <= mr; ++dy) {
+                for (int dx = -mr; dx <= mr; ++dx) {
+                    int d1 = dx * dx + dy * dy;
+                    int d2 = (dx - mr / 2) * (dx - mr / 2) + (dy + mr / 3) * (dy + mr / 3);
+                    if (d1 <= mr * mr && d2 >= (mr * mr * 3) / 4) {
+                        s_target->fill(Rect{(int16_t)(cx + dx), (int16_t)(cy + dy), 1, 1}, ink);
+                    }
+                }
+            }
+            s_target->fill(Rect{(int16_t)(cx + mr - 2), (int16_t)(cy - mr + 2), 2, 2}, ink);
+            s_target->fill(Rect{(int16_t)(cx + mr + 2), (int16_t)(cy - 1), 2, 2}, ink);
+        } else {
+            int sr = std::max(4, r / 2);
+            s_target->stroke(Rect{(int16_t)(cx - sr), (int16_t)(cy - sr), (int16_t)(sr * 2), (int16_t)(sr * 2)}, ink, 2, sr);
+            s_target->fill(Rect{(int16_t)(cx - 1), (int16_t)(cy - r), 2, 4}, ink);
+            s_target->fill(Rect{(int16_t)(cx - 1), (int16_t)(cy + r - 3), 2, 4}, ink);
+            s_target->fill(Rect{(int16_t)(cx - r), (int16_t)(cy - 1), 4, 2}, ink);
+            s_target->fill(Rect{(int16_t)(cx + r - 3), (int16_t)(cy - 1), 4, 2}, ink);
+            int d = (r * 7) / 10;
+            draw_line_b(cx - d, cy - d, cx - d + 2, cy - d + 2, ink);
+            draw_line_b(cx + d, cy - d, cx + d - 2, cy - d + 2, ink);
+            draw_line_b(cx - d, cy + d, cx - d + 2, cy + d - 2, ink);
+            draw_line_b(cx + d, cy + d, cx + d - 2, cy + d - 2, ink);
+        }
     } else {
-        /* Default / offline: simple cloud outline */
         draw_cloud_shape(cx, cy, w - 2, h - 4, ink);
     }
+}
+
+void draw_weather_icon(int cx, int cy, int r, const char *summary, Color color)
+{
+    draw_weather_icon_ex(cx, cy, r, summary, color, false);
 }
 
 void draw_cjk_scaled_centered(int cx, int cy, int target_px, const char *utf8, Color color, int gap)
 {
     if (!utf8 || !utf8[0]) return;
-    FontId font = (target_px >= 24) ? FONT_M28 : (target_px >= 19 ? FONT_M20 : FONT_M16);
+    const uint16_t px = (uint16_t)std::clamp(target_px, 14, 84);
     if (gap < 0) gap = 0;
-    /* Split UTF-8 glyphs so 2-char HA card labels (e.g. 相框, 客廳) honor gap spacing. */
+    /* Split UTF-8 glyphs so 2-char HA card labels (e.g. 相框, 客廳) honor gap spacing at native vector size. */
     char gbuf[4][8];
     int gw[4] = {};
     int ng = 0, total_w = 0;
@@ -2812,19 +3528,20 @@ void draw_cjk_scaled_centered(int cx, int cy, int target_px, const char *utf8, C
         if (len == 0 || len >= sizeof(gbuf[0])) break;
         memcpy(gbuf[ng], utf8 + pos, len);
         gbuf[ng][len] = '\0';
-        gw[ng] = text_width(font, gbuf[ng]);
+        gw[ng] = text_width_sized(px, gbuf[ng]);
         total_w += gw[ng] + (ng > 0 ? gap : 0);
         pos += len;
         ng++;
     }
+    const int lh = (px * 122 + 50) / 100;
     if (ng == 0 || utf8[pos] != '\0') {
-        draw_text_centered(cx, cy - line_height(font) / 2, font, utf8, color);
+        draw_text_centered_sized(cx, cy - lh / 2, px, utf8, color);
         return;
     }
     int x = cx - total_w / 2;
-    int y = cy - line_height(font) / 2;
+    int y = cy - lh / 2;
     for (int i = 0; i < ng; ++i) {
-        draw_text(x, y, font, gbuf[i], color);
+        draw_text_sized(x, y, px, gbuf[i], color);
         x += gw[i] + gap;
     }
 }
@@ -2868,12 +3585,12 @@ extern "C" esp_err_t muse_ui_start(void)
     static freeink::ui::DisplayTarget target(s_display.getFrameBuffer(), s_display.getDisplayWidth(),
                                              s_display.getDisplayHeight(), s_display.getDisplayWidthBytes());
     s_target = &target;
-    s_landscape = load_saved_landscape();
-    if (s_landscape) {
-        target.setOrientation(freeink::ui::Orientation::Portrait);
-    }
+    s_landscape.store(load_saved_landscape(), std::memory_order_release);
+    target.setOrientation(s_landscape.load(std::memory_order_acquire) ? freeink::ui::Orientation::LandscapeCounterClockwise
+                                                                      : freeink::ui::Orientation::Portrait);
     g_w = target.logicalWidth();
     g_h = target.logicalHeight();
+    s_touch_wh.store(((uint32_t)(uint16_t)g_w << 16) | (uint32_t)(uint16_t)g_h, std::memory_order_release);
     if (g_w != muse_board->width || g_h != muse_board->height) {
         ESP_LOGW(TAG, "panel is %dx%d, board says %dx%d", g_w, g_h, muse_board->width, muse_board->height);
     }
@@ -2881,13 +3598,21 @@ extern "C" esp_err_t muse_ui_start(void)
 
     s_art = (uint8_t *)heap_caps_malloc((size_t)(MUSE_PX_W * 5 + 7) / 8 * MUSE_PX_W * 5, MALLOC_CAP_SPIRAM);
     s_art_rows = (uint16_t *)heap_caps_malloc((size_t)MUSE_PX_W * 5 * ART_STRIP * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
-    s_image_mutex = xSemaphoreCreateMutex();
+    static portMUX_TYPE s_img_mux = portMUX_INITIALIZER_UNLOCKED;
+    muse_eink_util::ensure_mutex(s_image_mutex, s_img_mux);
+    muse_eink_util::ensure_mutex(s_fb_mtx, s_img_mux);
+    muse_eink_util::ensure_mutex(s_ss_timer_mtx, s_img_mux);
     s_touch_q = xQueueCreate(32, sizeof(TouchEvent));
-    if (!s_art || !s_art_rows || !s_image_mutex || !s_touch_q) {
-        ESP_LOGE(TAG, "ui alloc failed (art=%p rows=%p mtx=%p q=%p int=%u psram=%u)",
-                 s_art, s_art_rows, s_image_mutex, s_touch_q,
+    s_menu_key_q = xQueueCreate(8, sizeof(muse_menu_key_t));
+    if (!s_art || !s_art_rows || !s_image_mutex || !s_fb_mtx || !s_ss_timer_mtx || !s_touch_q || !s_menu_key_q) {
+        ESP_LOGE(TAG, "ui alloc failed (art=%p rows=%p mtx=%p fb=%p q=%p int=%u psram=%u)",
+                 s_art, s_art_rows, s_image_mutex, s_fb_mtx, s_touch_q,
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+        if (s_art) { heap_caps_free(s_art); s_art = nullptr; }
+        if (s_art_rows) { heap_caps_free(s_art_rows); s_art_rows = nullptr; }
+        if (s_touch_q) { vQueueDelete(s_touch_q); s_touch_q = nullptr; }
+        if (s_menu_key_q) { vQueueDelete(s_menu_key_q); s_menu_key_q = nullptr; }
         return ESP_ERR_NO_MEM;
     }
 
@@ -2901,7 +3626,7 @@ extern "C" esp_err_t muse_ui_start(void)
     app.on(ACTION_MUSE, on_muse);
     app.on(ACTION_IMAGE, on_image);
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
-    app.on(ACTION_CHAT, [](const ActionEvent &, void *) { taurus_chat_open(); });
+    app.on(ACTION_CHAT, [](const ActionEvent &, void *) { taurus_chat_open_reader(); });
     app.on(ACTION_TOOLBOX, [](const ActionEvent &, void *) { toolbox_open(); });
     app.on(ACTION_CANCEL_REC, [](const ActionEvent &, void *) {
         s_pending_qp_label[0] = '\0';
@@ -2918,10 +3643,10 @@ extern "C" esp_err_t muse_ui_start(void)
         muse_input_touch_talk(false);
         muse_voice_talk_pressed();
     });
-    app.on(ACTION_QP_0, [](const ActionEvent &, void *) { quick_prompts_load(); start_quick_prompt_recording(s_quick_prompts[0].label, s_quick_prompts[0].prompt); });
-    app.on(ACTION_QP_1, [](const ActionEvent &, void *) { quick_prompts_load(); start_quick_prompt_recording(s_quick_prompts[1].label, s_quick_prompts[1].prompt); });
-    app.on(ACTION_QP_2, [](const ActionEvent &, void *) { quick_prompts_load(); start_quick_prompt_recording(s_quick_prompts[2].label, s_quick_prompts[2].prompt); });
-    app.on(ACTION_QP_3, [](const ActionEvent &, void *) { quick_prompts_load(); start_quick_prompt_recording(s_quick_prompts[3].label, s_quick_prompts[3].prompt); });
+    app.on(ACTION_QP_0, [](const ActionEvent &, void *) { QuickPromptItem qp[kQuickPromptCount]; quick_prompts_snapshot(qp); start_quick_prompt_recording(qp[0].label, qp[0].prompt); });
+    app.on(ACTION_QP_1, [](const ActionEvent &, void *) { QuickPromptItem qp[kQuickPromptCount]; quick_prompts_snapshot(qp); start_quick_prompt_recording(qp[1].label, qp[1].prompt); });
+    app.on(ACTION_QP_2, [](const ActionEvent &, void *) { QuickPromptItem qp[kQuickPromptCount]; quick_prompts_snapshot(qp); start_quick_prompt_recording(qp[2].label, qp[2].prompt); });
+    app.on(ACTION_QP_3, [](const ActionEvent &, void *) { QuickPromptItem qp[kQuickPromptCount]; quick_prompts_snapshot(qp); start_quick_prompt_recording(qp[3].label, qp[3].prompt); });
     app.on(ACTION_QP_CUSTOM, [](const ActionEvent &, void *) {
         start_quick_prompt_recording("自訂捷徑", "請幫我更新 Muse 快捷語音按鈕（最多 4 組，包含按鈕名稱與對應引導詞），我想調整的是：");
     });
@@ -2937,6 +3662,10 @@ extern "C" esp_err_t muse_ui_start(void)
                                   MUSE_UI_CORE)
         : pdFAIL;
     if (ui_ok != pdPASS || tp_ok != pdPASS) {
+        if (ui_ok == pdPASS && s_task) {
+            vTaskDelete(s_task);
+            s_task = nullptr;
+        }
         ESP_LOGE(TAG, "ui/touch task create failed (ui=%d tp=%d int_free=%u int_largest=%u)",
                  (int)ui_ok, (int)tp_ok,
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
@@ -2944,8 +3673,10 @@ extern "C" esp_err_t muse_ui_start(void)
         return ESP_ERR_NO_MEM;
     }
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
+    muse_nvs_store_migrate_if_needed();
     sticky_push_cfg_init();
     sticky_buzzer_init();
+    muse_sd_worker_init();
 #endif
     s_ready = true;
     ESP_LOGI(TAG, "UI up: %dx%d e-paper, %d px Muse, %d ms frames", g_w, g_h, s_canvas_px, muse_board->frame_ms);
@@ -3015,8 +3746,10 @@ extern "C" void muse_ui_preview_brightness(int pct)
 extern "C" bool muse_ui_image_size(int *w, int *h)
 {
     if (!w || !h || !heap_caps_get_total_size(MALLOC_CAP_SPIRAM)) return false;
+    if (s_image_mutex) xSemaphoreTake(s_image_mutex, portMAX_DELAY);
     *w = g_w;
     *h = g_h;
+    if (s_image_mutex) xSemaphoreGive(s_image_mutex);
     return true;
 }
 
@@ -3027,21 +3760,31 @@ extern "C" int muse_ui_image_bits(void)
 
 extern "C" bool muse_ui_image_draw(int x, int y, int w, int h, const uint16_t *pixels)
 {
-    if (!s_ready || x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > g_w || y + h > g_h) return false;
+    if (!s_ready || !pixels || x < 0 || y < 0 || w <= 0 || h <= 0) return false;
     xSemaphoreTake(s_image_mutex, portMAX_DELAY);
     if (!s_image_buf) {
+        if (g_w <= 0 || g_h <= 0 || x + w > g_w || y + h > g_h) {
+            xSemaphoreGive(s_image_mutex);
+            return false;
+        }
         /* The first rectangle of an image: paper to draw onto. */
-        s_image_buf = (uint16_t *)heap_caps_malloc((size_t)g_w * g_h * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
+        s_image_buf = (uint16_t *)heap_caps_malloc((size_t)g_w * (size_t)g_h * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
         if (!s_image_buf) {
             xSemaphoreGive(s_image_mutex);
             return false;
         }
-        for (size_t i = 0; i < (size_t)g_w * g_h; i++) s_image_buf[i] = 0xFFFF;
+        s_image_buf_w = g_w;
+        s_image_buf_h = g_h;
+        for (size_t i = 0; i < (size_t)s_image_buf_w * (size_t)s_image_buf_h; i++) s_image_buf[i] = 0xFFFF;
         muse_state_set_asleep(false);
+    }
+    if (x + w > s_image_buf_w || y + h > s_image_buf_h) {
+        xSemaphoreGive(s_image_mutex);
+        return false;
     }
     const uint8_t *src = (const uint8_t *)pixels;
     for (int row = 0; row < h; row++) {
-        uint16_t *dst = s_image_buf + (size_t)(y + row) * g_w + x;
+        uint16_t *dst = s_image_buf + (size_t)(y + row) * (size_t)s_image_buf_w + (size_t)x;
         for (int i = 0; i < w; i++, src += 2) dst[i] = (uint16_t)(src[0] << 8 | src[1]);
     }
     xSemaphoreGive(s_image_mutex);
@@ -3059,7 +3802,7 @@ extern "C" void muse_ui_image_done(void)
         s_image_new = s_image_bits != nullptr;
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
         if (s_image_bits && sticky_settings_save_push_images()) {
-            sticky_push_save_image_bits(s_image_bits, g_w, g_h, (int64_t)time(NULL),
+            sticky_push_save_image_bits(s_image_bits, s_image_bits_w, s_image_bits_h, (int64_t)time(NULL),
                                         saved_path, sizeof(saved_path));
         }
 #endif
@@ -3074,21 +3817,7 @@ extern "C" void muse_ui_image_done(void)
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
 extern "C" bool muse_eink_show_saved_g4(const char *path)
 {
-    if (!s_ready || !path || !path[0]) return false;
-    uint8_t *bits = nullptr;
-    int w = 0, h = 0;
-    if (!sticky_push_load_image_bits(path, &bits, &w, &h) || w != g_w || h != g_h) {
-        if (bits) heap_caps_free(bits);
-        return false;
-    }
-    xSemaphoreTake(s_image_mutex, portMAX_DELAY);
-    heap_caps_free(s_image_bits);
-    s_image_bits = bits;
-    s_image_new = true;
-    xSemaphoreGive(s_image_mutex);
-    muse_state_set_asleep(false);
-    request_draw();
-    return true;
+    return show_saved_g4_impl(path, true);
 }
 #endif
 
@@ -3116,9 +3845,15 @@ const char *sticky_sleep_block_reason(void)
     if (pw.usb) return "USB 已連接";
     if (muse_settings_sleep_s() == 0) return "待機設為永不";
     if (sticky_get_ds_mode() == 1) return "深眠模式已停用";
+    if (sticky_get_ds_mode() == 0) {
+        struct tm ltm{};
+        if (muse_clock_local(&ltm) && !(ltm.tm_hour >= 23 || ltm.tm_hour < 7)) {
+            return "白天淺睡(23時深眠)";
+        }
+    }
     if (taurus_chat_has_active_push()) return "推播卡開啟中";
-    if (s_settings || toolbox_is_open() || games_is_open() || stocks_is_open() || ha_is_open() || tuner_is_open() ||
-        weather_is_open() || notes_is_open() || pomodoro_is_open() || calendar_is_open() ||
+    if (toolbox_is_open() || games_is_open() || stocks_is_open() || ha_is_open() || tuner_is_open() ||
+        weather_is_open() || notes_is_open() || pomodoro_is_open() || quiz_is_open() || calendar_is_open() ||
         taurus_chat_is_open()) {
         return "工具頁開啟中";
     }
@@ -3132,43 +3867,9 @@ const char *sticky_sleep_block_reason(void)
 extern "C" void muse_menu_key(muse_menu_key_t key)
 {
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
-    if (s_pocket_lock) {
-        muse_eink_set_pocket_lock(false);
-        return;
-    }
-    if (s_settings) {
-        if (key == MUSE_MENU_UP) settings_handle_key(true);
-        else if (key == MUSE_MENU_DOWN) settings_handle_key(false);
-        return;
-    }
-    if (toolbox_is_open()) {
-        if (key == MUSE_MENU_UP) toolbox_handle_key(true);
-        else if (key == MUSE_MENU_DOWN) toolbox_handle_key(false);
-        return;
-    }
-    if (s_image_shown) {
-        if (key == MUSE_MENU_UP) {
-            xSemaphoreTake(s_image_mutex, portMAX_DELAY);
-            bool pinned = s_image_bits && sticky_push_pin_wallpaper_bits(s_image_bits, g_w, g_h, (int64_t)time(NULL));
-            xSemaphoreGive(s_image_mutex);
-            if (pinned) sticky_buzzer_beep_async(60);
-            image_hide();
-            request_draw();
-        } else if (key == MUSE_MENU_DOWN) {
-            image_hide();
-            request_draw();
-        }
-        return;
-    }
-    if (taurus_chat_is_open()) {
-        if (key == MUSE_MENU_UP) taurus_chat_handle_key(true);
-        else if (key == MUSE_MENU_DOWN) taurus_chat_handle_key(false);
-        return;
-    }
-    if (key == MUSE_MENU_UP) {
-        taurus_chat_open_reader();
-    } else if (key == MUSE_MENU_DOWN && sticky_push_has_wallpaper()) {
-        muse_eink_show_saved_g4("/storage/sleep_art/sleep_art.g4");
+    if (s_menu_key_q && s_task) {
+        xQueueSend(s_menu_key_q, &key, 0);
+        xTaskNotifyGive(s_task);
     }
 #else
     (void)key;
@@ -3182,55 +3883,80 @@ extern "C" bool muse_menu_is_open(void)
 
 
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
-RTC_DATA_ATTR static uint32_t s_ds_push_elapsed_min = 0;
+struct StickyDsDiag {
+    uint32_t magic;
+    uint32_t wake_count;
+    uint32_t refresh_ok_count;
+    uint8_t  last_event;     /* 0=none 1=hold_img 2=skip_unchanged 3=fb_null 4=fonts_fail 5=refreshed */
+    uint8_t  last_prev_valid;
+    uint8_t  last_curr_valid;
+    uint8_t  last_has_utc;
+    uint8_t  last_use_partial;
+    uint8_t  last_prev_h;
+    uint8_t  last_prev_m;
+    uint8_t  last_curr_h;
+    uint8_t  last_curr_m;
+    int8_t   last_batt_pct;
+    uint32_t last_fail_count;
+};
+static constexpr uint32_t kDsDiagMagic = 0x44534447u; /* "DSDG" */
+RTC_DATA_ATTR static StickyDsDiag s_ds_diag = {};
+RTC_DATA_ATTR static int64_t s_ds_last_push_utc = 0;
 RTC_DATA_ATTR static uint32_t s_ds_refresh_fail_count = 0;
 
 extern "C" bool muse_eink_sticky_ds_clock_boot_check(void)
 {
     if (!sticky_ds_clock_is_timer_wake()) {
-        s_ds_push_elapsed_min = 0;
+        s_ds_last_push_utc = 0;
         sticky_ds_clock_clear();
         return false;
     }
+
+    if (s_ds_diag.magic != kDsDiagMagic) {
+        memset(&s_ds_diag, 0, sizeof(s_ds_diag));
+        s_ds_diag.magic = kDsDiagMagic;
+    }
+    s_ds_diag.wake_count++;
+    /* Keep piezo buzzer (GPIO48) and GT911 RST (GPIO41) firmly LOW throughout timer wake
+     * so neither floats during the EPD charge-pump surge. */
+    gpio_set_direction(GPIO_NUM_48, GPIO_MODE_OUTPUT);
+    gpio_set_level(GPIO_NUM_48, 0);
+    gpio_set_direction(GPIO_NUM_41, GPIO_MODE_OUTPUT);
+    gpio_set_level(GPIO_NUM_41, 0);
 
     int16_t off_min = 480;
     bool is_24h = true;
     uint16_t ticks = 0;
     sticky_clock_snap_t prev{};
     sticky_ds_clock_get_state(&off_min, &is_24h, &ticks, &prev);
+    s_ds_diag.last_prev_valid = prev.valid ? 1 : 0;
+    s_ds_diag.last_prev_h = prev.hour;
+    s_ds_diag.last_prev_m = prev.min;
 
     /* Read PCF8563 UTC + SHT40 temp/humidity + BQ27220 battery % on I2C1 */
     sticky_sensor_bus_ensure();
     time_t utc = 0;
-    bool has_utc = sticky_rtc_read_utc(&utc);
+    bool has_utc = false;
+    for (int rtc_try = 0; rtc_try < 3; ++rtc_try) {
+        if (rtc_try > 0) vTaskDelay(pdMS_TO_TICKS(5));
+        if (sticky_rtc_read_utc(&utc)) { has_utc = true; break; }
+    }
     if (!has_utc) {
         utc = time(NULL);
         has_utc = (utc >= 1704067200LL);
     }
+    s_ds_diag.last_has_utc = has_utc ? 1 : 0;
     float tc = 0.0f, rh = 0.0f;
     bool has_env = sticky_sht40_read_now(&tc, &rh);
     int wk_min = sticky_settings_wakeup_interval_min();
-    if (wk_min > 0 && has_utc) {
-        struct tm wk_tm{};
-        time_t wk_loc = utc + (time_t)off_min * 60;
-        gmtime_r(&wk_loc, &wk_tm);
-        bool late_night = (wk_tm.tm_hour >= 23) || (wk_tm.tm_hour < 7);
-        uint32_t step_min = late_night ? 15u : ((sticky_get_ds_clock_cadence() == 1) ? 1u : 5u);
-        s_ds_push_elapsed_min += step_min;
-        if (s_ds_push_elapsed_min >= (uint32_t)wk_min) {
-            s_ds_push_elapsed_min = 0;
-            if (sticky_get_ds_sync_mode() == 1) {
-                ESP_LOGI(TAG, "ds_clock: legacy full-boot push wake-up (%d min), booting Muse", wk_min);
-                sticky_ds_clock_clear();
-                return false;
-            }
-            /* Headless silent mode (default): keep touch/BLE/audio OFF and stay on sleep calendar */
-            ESP_LOGI(TAG, "ds_clock: silent headless sync interval reached (%d min); touch/BLE stay OFF", wk_min);
-        }
-    }
     if (sticky_ds_clock_is_holding_image()) {
+        s_ds_diag.last_event = 1;
         /* Preserve pushed image on bistable e-paper across RTC timer wakeups without refreshing */
-        sticky_enter_deep_sleep_clock(off_min, is_24h, false, &prev, ticks, 0);
+        if (!sticky_enter_deep_sleep_clock_ex(off_min, is_24h, false, &prev, ticks, 0, 0)) {
+            sticky_ds_clock_clear();
+            return false;
+        }
+        return true;
     }
 
     int batt_pct = -1;
@@ -3261,56 +3987,125 @@ extern "C" bool muse_eink_sticky_ds_clock_boot_check(void)
     curr.batt_pct = (batt_pct >= 0 && batt_pct <= 100)
                         ? (int8_t)batt_pct
                         : ((prev.batt_pct >= 0 && prev.batt_pct <= 100) ? prev.batt_pct : (int8_t)-1);
+    s_ds_diag.last_curr_valid = curr.valid ? 1 : 0;
+    s_ds_diag.last_curr_h = curr.hour;
+    s_ds_diag.last_curr_m = curr.min;
+    s_ds_diag.last_batt_pct = curr.batt_pct;
 
     /* Respect user cadence: 0=hourly Roman numerals (max battery), 1=daytime per-minute HH:MM */
     bool per_min = (sticky_get_ds_clock_cadence() == 1);
     bool is_night = (curr.valid && (curr.hour >= 23 || curr.hour < 7));
     bool time_changed = !prev.valid || !curr.valid ||
                         (curr.hour != prev.hour || curr.mday != prev.mday || (!is_night && per_min && curr.min != prev.min));
-    bool temp_changed = (!is_night && curr.temp_x10 != INT16_MIN && prev.temp_x10 != INT16_MIN)
+    bool temp_changed = (!is_night && per_min && curr.temp_x10 != INT16_MIN && prev.temp_x10 != INT16_MIN)
                             ? (abs((int)curr.temp_x10 - (int)prev.temp_x10) >= 10) : false;
-    bool batt_changed = (!is_night && curr.batt_pct >= 0 && prev.batt_pct >= 0)
+    bool batt_changed = (!is_night && per_min && curr.batt_pct >= 0 && prev.batt_pct >= 0)
                             ? (abs((int)curr.batt_pct - (int)prev.batt_pct) >= 5) : false;
+    /* Daytime wall-clock aligned push wake decision (nighttime 23:00-06:59 stays offline, Roman hour only). */
+    bool want_push_wake = false;
+    if (!is_night && sticky_get_ds_sync_mode() == 1 && wk_min > 0 && has_utc) {
+        if (s_ds_last_push_utc <= 0 || (int64_t)utc < s_ds_last_push_utc) {
+            s_ds_last_push_utc = (int64_t)utc;
+        } else {
+            const int64_t elapsed_s = (int64_t)utc - s_ds_last_push_utc;
+            const bool slot_hit = curr.valid && ((curr.min % wk_min) <= 2) && (elapsed_s >= (int64_t)(wk_min - 5) * 60LL);
+            const bool overdue  = (elapsed_s >= (int64_t)wk_min * 60LL);
+            if (slot_hit || overdue) {
+                s_ds_last_push_utc = (int64_t)utc;
+                want_push_wake = true;
+            }
+        }
+    }
+
     if (prev.valid && !time_changed && !temp_changed && !batt_changed) {
-        sticky_enter_deep_sleep_clock(off_min, is_24h, false, &prev, ticks, cur_sec);
+        if (want_push_wake) {
+            ESP_LOGI(TAG, "ds_clock: daytime push wake-up (%d min slot %02d:%02d), booting Muse",
+                     wk_min, (int)curr.hour, (int)curr.min);
+            sticky_ds_clock_clear();
+            return false;
+        }
+        s_ds_diag.last_event = 2;
+        sticky_clock_snap_t sleep_snap = prev;
+        if (curr.valid) sleep_snap.min = curr.min;
+        if (!sticky_enter_deep_sleep_clock_ex(off_min, is_24h, false, &sleep_snap, ticks, cur_sec, 0)) {
+            sticky_ds_clock_clear();
+            return false;
+        }
+        return true;
     }
 
     /* Initialize display + fonts minimally (no Wi-Fi, no BLE, no audio).
-     * Allow 20 ms for E-ink power rail settle after releasing deep-sleep holds. */
-    vTaskDelay(pdMS_TO_TICKS(20));
+     * Allow 50 ms for E-ink power rail settle after releasing deep-sleep holds. */
+    vTaskDelay(pdMS_TO_TICKS(50));
     s_display.begin();
     uint8_t *fb = s_display.getFrameBuffer();
     if (!fb) {
         s_ds_refresh_fail_count++;
-        ESP_LOGW(TAG, "ds_clock: getFrameBuffer NULL (fail=%lu); keeping prev snapshot to retry",
-                 (unsigned long)s_ds_refresh_fail_count);
-        sticky_enter_deep_sleep_clock(off_min, is_24h, false, &prev, ticks, cur_sec);
+        int retry_sec = (s_ds_refresh_fail_count == 1) ? 60 : (s_ds_refresh_fail_count == 2 ? 180 : 600);
+        s_ds_diag.last_event = 3;
+        s_ds_diag.last_fail_count = s_ds_refresh_fail_count;
+        ESP_LOGW(TAG, "ds_clock: getFrameBuffer NULL (fail=%lu); retrying in %ds",
+                 (unsigned long)s_ds_refresh_fail_count, retry_sec);
+        if (!sticky_enter_deep_sleep_clock_ex(off_min, is_24h, false, &prev, ticks, cur_sec, retry_sec)) {
+            sticky_ds_clock_clear();
+            return false;
+        }
+        return true;
     }
     static freeink::ui::DisplayTarget ds_target(fb, s_display.getDisplayWidth(),
                                                 s_display.getDisplayHeight(), s_display.getDisplayWidthBytes());
+    ds_target.setOrientation(load_saved_landscape() ? freeink::ui::Orientation::LandscapeCounterClockwise
+                                                    : freeink::ui::Orientation::Portrait);
     s_target = &ds_target;
     g_w = ds_target.logicalWidth();
     g_h = ds_target.logicalHeight();
+    ds_target.setClipRect(Rect{0, 0, (int16_t)g_w, (int16_t)g_h});
     if (!fonts_init(ds_target)) {
         s_ds_refresh_fail_count++;
-        ESP_LOGW(TAG, "ds_clock: fonts_init failed (fail=%lu); keeping prev snapshot to retry",
-                 (unsigned long)s_ds_refresh_fail_count);
+        int retry_sec = (s_ds_refresh_fail_count == 1) ? 60 : (s_ds_refresh_fail_count == 2 ? 180 : 600);
+        s_ds_diag.last_event = 4;
+        s_ds_diag.last_fail_count = s_ds_refresh_fail_count;
+        ESP_LOGW(TAG, "ds_clock: fonts_init failed (fail=%lu); retrying in %ds",
+                 (unsigned long)s_ds_refresh_fail_count, retry_sec);
         s_display.deepSleep();
-        sticky_enter_deep_sleep_clock(off_min, is_24h, false, &prev, ticks, cur_sec);
+        if (!sticky_enter_deep_sleep_clock_ex(off_min, is_24h, false, &prev, ticks, cur_sec, retry_sec)) {
+            sticky_ds_clock_clear();
+            return false;
+        }
+        return true;
     }
 
-    /* Render Roman numerals (hourly mode) or HH:MM (per-minute desk clock mode) */
+    /* Render Roman numerals (hourly mode) or HH:MM (per-minute desk clock mode).
+     * IMPORTANT: Keep setCustomLUT(false) — calling setCustomLUT(true) without a LUT
+     * pointer dereferences NULL inside Ssd1677Driver::setCustomLut(). Native OTP
+     * sequences on Sticky (0xFF partial / 0xF7 full) handle both modes cleanly. */
     bool use_partial = per_min && prev.valid && curr.valid && (curr.hour == prev.hour) && (ticks < 15);
+    s_ds_diag.last_use_partial = use_partial ? 1 : 0;
     s_target->fill(Rect{0, 0, (int16_t)g_w, (int16_t)g_h}, Paint::solid(Color::White));
     draw_sticky_clock_header(curr, !per_min || is_night);
-    calendar_draw_sleep_body(cal_y, cal_m, cal_d, cal_wd, curr.batt_pct, curr.temp_x10, curr.rh_x10);
-    s_display.setCustomLUT(use_partial);
+    if (sticky_get_ds_style() == 1) {
+        calendar_draw_sleep_body(cal_y, cal_m, cal_d, cal_wd, curr.batt_pct, curr.temp_x10, curr.rh_x10);
+    }
+    s_display.setCustomLUT(false);
     s_display.displayBuffer(use_partial ? EInkDisplay::FAST_REFRESH : EInkDisplay::FULL_REFRESH, true);
     s_ds_refresh_fail_count = 0;
+    s_ds_diag.last_fail_count = 0;
+    s_ds_diag.last_event = 5;
+    s_ds_diag.refresh_ok_count++;
     ticks = use_partial ? (uint16_t)(ticks + 1) : 0;
 
     s_display.deepSleep();
-    sticky_enter_deep_sleep_clock(off_min, is_24h, false, &curr, ticks, cur_sec);
+    if (want_push_wake) {
+        /* Clock/calendar was refreshed first so we never miss an hourly Roman numeral flip on push wake. */
+        ESP_LOGI(TAG, "ds_clock: clock drawn (%02d:%02d); proceeding to daytime push wake-up (%d min)",
+                 (int)curr.hour, (int)curr.min, wk_min);
+        sticky_ds_clock_clear();
+        return false;
+    }
+    if (!sticky_enter_deep_sleep_clock_ex(off_min, is_24h, false, &curr, ticks, cur_sec, 0)) {
+        sticky_ds_clock_clear();
+        return false;
+    }
     return true;
 }
 #endif
@@ -3318,6 +4113,7 @@ extern "C" bool muse_eink_sticky_ds_clock_boot_check(void)
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
 static esp_timer_handle_t s_slideshow_timer = nullptr;
 static std::atomic<bool> s_ss_pending{false};
+static portMUX_TYPE s_ss_mux = portMUX_INITIALIZER_UNLOCKED;
 static char s_ss_dir[128] = "/sdcard/muse/images";
 static int s_ss_idx = 0;
 static bool s_ss_shuffle = false;
@@ -3325,6 +4121,7 @@ static bool s_ss_shuffle = false;
 static void slideshow_timer_cb(void *)
 {
     s_ss_pending.store(true);
+    if (s_task) xTaskNotifyGive(s_task);
 }
 
 static void slideshow_run_step(void);
@@ -3337,7 +4134,16 @@ extern "C" bool muse_eink_slideshow_poll(void)
 
 static void slideshow_run_step(void)
 {
-    DIR *dp = opendir(s_ss_dir);
+    char dir_snap[128];
+    bool shuffle_snap = false;
+    int idx_snap = 0;
+    portENTER_CRITICAL(&s_ss_mux);
+    strlcpy(dir_snap, s_ss_dir, sizeof(dir_snap));
+    shuffle_snap = s_ss_shuffle;
+    idx_snap = s_ss_idx;
+    portEXIT_CRITICAL(&s_ss_mux);
+
+    DIR *dp = opendir(dir_snap);
     if (!dp) return;
     char files[16][64];
     int count = 0;
@@ -3350,9 +4156,17 @@ static void slideshow_run_step(void)
     }
     closedir(dp);
     if (count == 0) return;
-    int pick = s_ss_shuffle ? (int)(esp_random() % (uint32_t)count) : (s_ss_idx++ % count);
+    int pick = 0;
+    if (shuffle_snap) {
+        pick = (int)(esp_random() % (uint32_t)count);
+    } else {
+        pick = idx_snap % count;
+        portENTER_CRITICAL(&s_ss_mux);
+        s_ss_idx = (idx_snap + 1) % count;
+        portEXIT_CRITICAL(&s_ss_mux);
+    }
     char full[196];
-    snprintf(full, sizeof(full), "%.127s/%.63s", s_ss_dir, files[pick]);
+    snprintf(full, sizeof(full), "%.127s/%.63s", dir_snap, files[pick]);
     muse_eink_show_saved_g4(full);
 }
 
@@ -3361,6 +4175,7 @@ extern "C" void muse_eink_force_refresh(bool full)
     sticky_diag_log("I", full ? "force_refresh: full" : "force_refresh: fast");
     s_need_clean = full;
     s_draw_now = true;
+    if (s_task) xTaskNotifyGive(s_task);
 }
 
 extern "C" bool muse_eink_show_local_file(const char *path, int *out_ms)
@@ -3379,19 +4194,21 @@ extern "C" bool muse_eink_show_local_file(const char *path, int *out_ms)
 extern "C" int muse_eink_slideshow_ctrl(const char *action, const char *dir, int interval_s, bool shuffle)
 {
     if (action && strcmp(action, "stop") == 0) {
-        if (s_slideshow_timer) esp_timer_stop(s_slideshow_timer);
+        if (s_ss_timer_mtx && xSemaphoreTake(s_ss_timer_mtx, pdMS_TO_TICKS(500)) == pdTRUE) {
+            if (s_slideshow_timer) esp_timer_stop(s_slideshow_timer);
+            xSemaphoreGive(s_ss_timer_mtx);
+        } else if (s_slideshow_timer) {
+            esp_timer_stop(s_slideshow_timer);
+        }
         return 0;
     }
+    char dir_norm[128] = "/sdcard/muse/images";
     if (dir && dir[0]) {
-        sticky_normalize_muse_path(dir, s_ss_dir, sizeof(s_ss_dir), false);
-    } else {
-        snprintf(s_ss_dir, sizeof(s_ss_dir), "/sdcard/muse/images");
+        if (!sticky_normalize_muse_path(dir, dir_norm, sizeof(dir_norm), false)) return 0;
     }
-    s_ss_shuffle = shuffle;
-    s_ss_idx = 0;
     if (interval_s < 10) interval_s = 60;
 
-    DIR *dp = opendir(s_ss_dir);
+    DIR *dp = opendir(dir_norm);
     int count = 0;
     if (dp) {
         struct dirent *ent;
@@ -3403,6 +4220,13 @@ extern "C" int muse_eink_slideshow_ctrl(const char *action, const char *dir, int
     }
     if (count == 0) return 0;
 
+    portENTER_CRITICAL(&s_ss_mux);
+    strlcpy(s_ss_dir, dir_norm, sizeof(s_ss_dir));
+    s_ss_shuffle = shuffle;
+    s_ss_idx = 0;
+    portEXIT_CRITICAL(&s_ss_mux);
+
+    bool locked = (s_ss_timer_mtx && xSemaphoreTake(s_ss_timer_mtx, pdMS_TO_TICKS(500)) == pdTRUE);
     if (!s_slideshow_timer) {
         esp_timer_create_args_t ta{};
         ta.callback = slideshow_timer_cb;
@@ -3412,32 +4236,25 @@ extern "C" int muse_eink_slideshow_ctrl(const char *action, const char *dir, int
     if (s_slideshow_timer) {
         esp_timer_stop(s_slideshow_timer);
         s_ss_pending.store(true);
+        if (s_task) xTaskNotifyGive(s_task);
         esp_timer_start_periodic(s_slideshow_timer, (uint64_t)interval_s * 1000000ULL);
     }
+    if (locked) xSemaphoreGive(s_ss_timer_mtx);
     return count;
 }
 
 extern "C" void muse_eink_clear_to_home(void)
 {
-    if (s_slideshow_timer) esp_timer_stop(s_slideshow_timer);
-    if (s_image_shown) image_hide();
-    s_pull_menu = false;
-    s_pull_sleep_sub = false;
-    if (s_settings) set_page(false);
-#if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
-    if (taurus_chat_is_open()) taurus_chat_close();
-    if (toolbox_is_open()) toolbox_close();
-    if (games_is_open()) games_close();
-    if (stocks_is_open()) stocks_close();
-    if (ha_is_open()) ha_close();
-    if (tuner_is_open()) tuner_close();
-    if (weather_is_open()) weather_close();
-    if (notes_is_open()) notes_close();
-    if (pomodoro_is_open()) pomodoro_close();
-    if (calendar_is_open()) calendar_close();
-#endif
+    if (s_ss_timer_mtx && xSemaphoreTake(s_ss_timer_mtx, pdMS_TO_TICKS(500)) == pdTRUE) {
+        if (s_slideshow_timer) esp_timer_stop(s_slideshow_timer);
+        xSemaphoreGive(s_ss_timer_mtx);
+    } else if (s_slideshow_timer) {
+        esp_timer_stop(s_slideshow_timer);
+    }
+    s_clear_home_req.store(true);
     s_need_clean = true;
     s_draw_now = true;
+    if (s_task) xTaskNotifyGive(s_task);
 }
 
 static std::atomic<int> s_power_tier_idx{0};
@@ -3480,5 +4297,202 @@ extern "C" void muse_eink_device_find(int seconds)
     sticky_buzzer_play_pattern(pat, 9, 100, true);
     s_need_clean = true;
     s_draw_now = true;
+    if (s_task) xTaskNotifyGive(s_task);
+}
+
+extern "C" bool muse_eink_ui_console_cmd(const char *cmd)
+{
+    if (!cmd) return false;
+    if (!strcmp(cmd, "eink.info")) {
+        uint32_t wh = s_touch_wh.load(std::memory_order_acquire);
+        printf("@eink.info w=%d h=%d land=%d dark=%d settings=%d img=%d phys_w=%d phys_h=%d wb=%d\n",
+               (int)(wh >> 16), (int)(wh & 0xFFFFu),
+               (int)s_landscape.load(std::memory_order_acquire), (int)s_dark.load(),
+               (int)s_settings_atomic.load(std::memory_order_acquire), (int)s_image_shown.load(),
+               (int)s_display.getDisplayWidth(), (int)s_display.getDisplayHeight(),
+               (int)s_display.getDisplayWidthBytes());
+        fflush(stdout);
+        return true;
+    }
+    if (!strcmp(cmd, "storage.info")) {
+        sticky_storage_info_t st = {};
+        sticky_storage_get_info(&st);
+        printf("@storage.info {\"sd\":{\"present\":%s,\"total\":%llu,\"free\":%llu,\"fs\":\"%s\"},\"littlefs\":{\"mounted\":%s,\"total\":%llu,\"free\":%llu}}\n",
+               st.sd_present ? "true" : "false",
+               (unsigned long long)st.sd_total_bytes,
+               (unsigned long long)st.sd_free_bytes,
+               st.sd_present ? "fat32" : "none",
+               st.littlefs_mounted ? "true" : "false",
+               (unsigned long long)st.littlefs_total_bytes,
+               (unsigned long long)st.littlefs_free_bytes);
+        fflush(stdout);
+        return true;
+    }
+    if (!strcmp(cmd, "ds.info")) {
+        const bool diag_ok = (s_ds_diag.magic == kDsDiagMagic);
+        printf("@ds.info style=%u(%s) cadence=%u(%s) mode=%u(%s) sync=%u sleep_s=%d usb=%d img=%d hold=%d block=%s "
+               "diag_ok=%d wakes=%lu ok=%lu ev=%u fail=%lu prev=%u(%02u:%02u) curr=%u(%02u:%02u) utc=%u part=%u batt=%d\n",
+               (unsigned)sticky_get_ds_style(), sticky_ds_style_label(sticky_get_ds_style()),
+               (unsigned)sticky_get_ds_clock_cadence(), sticky_ds_clock_cadence_label(sticky_get_ds_clock_cadence()),
+               (unsigned)sticky_get_ds_mode(), sticky_ds_mode_label(sticky_get_ds_mode()),
+               (unsigned)sticky_get_ds_sync_mode(), (int)muse_settings_sleep_s(),
+               (int)gpio_get_level(GPIO_NUM_9), (int)s_image_shown.load(),
+               (int)sticky_ds_clock_is_holding_image(), sticky_sleep_block_reason(),
+               (int)diag_ok,
+               (unsigned long)(diag_ok ? s_ds_diag.wake_count : 0),
+               (unsigned long)(diag_ok ? s_ds_diag.refresh_ok_count : 0),
+               (unsigned)(diag_ok ? s_ds_diag.last_event : 0),
+               (unsigned long)(diag_ok ? s_ds_diag.last_fail_count : s_ds_refresh_fail_count),
+               (unsigned)(diag_ok ? s_ds_diag.last_prev_valid : 0),
+               (unsigned)(diag_ok ? s_ds_diag.last_prev_h : 0),
+               (unsigned)(diag_ok ? s_ds_diag.last_prev_m : 0),
+               (unsigned)(diag_ok ? s_ds_diag.last_curr_valid : 0),
+               (unsigned)(diag_ok ? s_ds_diag.last_curr_h : 0),
+               (unsigned)(diag_ok ? s_ds_diag.last_curr_m : 0),
+               (unsigned)(diag_ok ? s_ds_diag.last_has_utc : 0),
+               (unsigned)(diag_ok ? s_ds_diag.last_use_partial : 0),
+               (int)(diag_ok ? s_ds_diag.last_batt_pct : -1));
+        fflush(stdout);
+        return true;
+    }
+    if (!strncmp(cmd, "eink.ls=", 8)) {
+        const char *dir = cmd + 8;
+        const bool ok_sd = (strcmp(dir, "/sdcard") == 0 || strncmp(dir, "/sdcard/", 8) == 0);
+        const bool ok_st = (strcmp(dir, "/storage") == 0 || strncmp(dir, "/storage/", 9) == 0);
+        bool bad_ch = false;
+        for (const char *q = dir; *q; ++q) {
+            if ((unsigned char)*q < 0x20 || *q == '\\') { bad_ch = true; break; }
+        }
+        if ((!ok_sd && !ok_st) || bad_ch || strstr(dir, "..") != nullptr) {
+            printf("@eink.ls err=forbidden\n");
+            fflush(stdout);
+            return true;
+        }
+        DIR *dp = opendir(dir);
+        if (!dp) {
+            printf("@eink.ls dir=%s err=unavailable\n", dir);
+            fflush(stdout);
+            return true;
+        }
+        printf("@eink.ls dir=%s\n", dir);
+        struct dirent *ent;
+        int n = 0;
+        while ((ent = readdir(dp)) != nullptr && n < 48) {
+            if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) continue;
+            char full[256];
+            snprintf(full, sizeof(full), "%.120s/%.120s", dir, ent->d_name);
+            struct stat st{};
+            stat(full, &st);
+            printf("  %s%s (%ld B)\n", ent->d_name, S_ISDIR(st.st_mode) ? "/" : "", (long)st.st_size);
+            n++;
+        }
+        closedir(dp);
+        printf("@eink.ls_end n=%d\n", n);
+        fflush(stdout);
+        return true;
+    }
+    if (!strcmp(cmd, "eink.wake")) {
+        muse_state_set_asleep(false);
+        muse_state_poke();
+        s_draw_now = true;
+        if (s_task) xTaskNotifyGive(s_task);
+        printf("@eink.wake ok\n");
+        fflush(stdout);
+        return true;
+    }
+    if (!strcmp(cmd, "eink.clean")) {
+        muse_state_set_asleep(false);
+        muse_state_poke();
+        s_need_clean = true;
+        s_draw_now = true;
+        if (s_task) xTaskNotifyGive(s_task);
+        printf("@eink.clean ok\n");
+        fflush(stdout);
+        return true;
+    }
+    if (!strcmp(cmd, "eink.home")) {
+        muse_state_set_asleep(false);
+        muse_state_poke();
+        muse_eink_clear_to_home();
+        printf("@eink.home ok\n");
+        fflush(stdout);
+        return true;
+    }
+    if (!strncmp(cmd, "eink.orient=", 12)) {
+        int orient_v = 0;
+        bool land = (muse_eink_util::parse_strict_int(cmd + 12, &orient_v, 0, 1) && orient_v != 0);
+        int pw = s_display.getDisplayWidth();
+        int ph = s_display.getDisplayHeight();
+        int w_out = land ? std::max(pw, ph) : std::min(pw, ph);
+        int h_out = land ? std::min(pw, ph) : std::max(pw, ph);
+        muse_state_set_asleep(false);
+        muse_state_poke();
+        s_pending_orient_persist.store(false, std::memory_order_release);
+        s_pending_orient_req.store(land ? 1 : 0, std::memory_order_release);
+        s_draw_now = true;
+        if (s_task) xTaskNotifyGive(s_task);
+        printf("@eink.orient ok land=%d w=%d h=%d\n", land ? 1 : 0, w_out, h_out);
+        fflush(stdout);
+        return true;
+    }
+    if (!strcmp(cmd, "eink.snap")) {
+        const uint8_t *fb = s_display.getFrameBuffer();
+        const int pw = s_display.getDisplayWidth();
+        const int ph = s_display.getDisplayHeight();
+        const int wb = s_display.getDisplayWidthBytes();
+        if (!fb || pw <= 0 || ph <= 0 || wb <= 0) {
+            printf("@eink.snap error no_fb\n");
+            fflush(stdout);
+            return true;
+        }
+        const size_t total = (size_t)wb * (size_t)ph;
+        /* Snapshot FB into a temporary PSRAM buffer under s_fb_mtx so UART streaming never tears mid-draw. */
+        uint8_t *snap = (uint8_t *)heap_caps_malloc(total, MALLOC_CAP_SPIRAM);
+        if (!snap) snap = (uint8_t *)malloc(total);
+        int snap_w = g_w, snap_h = g_h, snap_land = (int)s_landscape.load(std::memory_order_acquire);
+        const uint8_t *src = fb;
+        if (snap) {
+            if (s_fb_mtx && xSemaphoreTake(s_fb_mtx, pdMS_TO_TICKS(2000)) != pdTRUE) {
+                free(snap);
+                printf("@eink.snap error busy\n");
+                fflush(stdout);
+                return true;
+            }
+            memcpy(snap, fb, total);
+            snap_w = g_w;
+            snap_h = g_h;
+            snap_land = (int)s_landscape.load(std::memory_order_acquire);
+            if (s_fb_mtx) xSemaphoreGive(s_fb_mtx);
+            src = snap;
+        }
+        static const char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        printf("@EINK_SNAP_BEGIN w=%d h=%d land=%d pw=%d ph=%d wb=%d bytes=%u\n",
+               snap_w, snap_h, snap_land, pw, ph, wb, (unsigned)total);
+        char linebuf[96];
+        size_t pos = 0;
+        while (pos < total) {
+            size_t chunk = total - pos;
+            if (chunk > 57) chunk = 57;
+            size_t out = 0;
+            for (size_t i = 0; i < chunk; i += 3) {
+                uint32_t v = ((uint32_t)src[pos + i]) << 16;
+                if (i + 1 < chunk) v |= ((uint32_t)src[pos + i + 1]) << 8;
+                if (i + 2 < chunk) v |= (uint32_t)src[pos + i + 2];
+                linebuf[out++] = kB64[(v >> 18) & 63];
+                linebuf[out++] = kB64[(v >> 12) & 63];
+                linebuf[out++] = (i + 1 < chunk) ? kB64[(v >> 6) & 63] : '=';
+                linebuf[out++] = (i + 2 < chunk) ? kB64[v & 63] : '=';
+            }
+            linebuf[out] = '\0';
+            puts(linebuf);
+            pos += chunk;
+            if ((pos % 2280) == 0) vTaskDelay(1);
+        }
+        if (snap) free(snap);
+        printf("@EINK_SNAP_END\n");
+        fflush(stdout);
+        return true;
+    }
+    return false;
 }
 #endif

@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include "muse_eink_util.h"
 #include <cstring>
 
 namespace muse_eink {
@@ -82,15 +83,23 @@ inline void copy_utf8_safe(char *dst, size_t cap, const char *src)
     while (src[len] != '\0') {
         unsigned char c = static_cast<unsigned char>(src[len]);
         size_t clen = 1;
-        if ((c & 0xE0) == 0xC0) clen = 2;
-        else if ((c & 0xF0) == 0xE0) clen = 3;
-        else if ((c & 0xF8) == 0xF0) clen = 4;
+        if (c >= 0xC2 && c <= 0xDF) clen = 2;
+        else if (c >= 0xE0 && c <= 0xEF) clen = 3;
+        else if (c >= 0xF0 && c <= 0xF4) clen = 4;
+        else if (c >= 0x80) break;
         if (len + clen > max_b) break;
         bool valid = true;
         for (size_t k = 1; k < clen; ++k) {
             if ((static_cast<unsigned char>(src[len + k]) & 0xC0) != 0x80) {
                 valid = false;
                 break;
+            }
+        }
+        if (valid && clen >= 3) {
+            const unsigned char c1 = static_cast<unsigned char>(src[len + 1]);
+            if ((c == 0xE0 && c1 < 0xA0) || (c == 0xED && c1 >= 0xA0) ||
+                (c == 0xF0 && c1 < 0x90) || (c == 0xF4 && c1 >= 0x90)) {
+                valid = false;
             }
         }
         if (!valid) break;
@@ -145,18 +154,19 @@ inline int resolve_slider_touch(const SliderGeom &g, int tx, int cur_val,
                                 int min_val, int max_val, int step = 5)
 {
     if (max_val <= min_val) return min_val;
+    const int s = (step > 0) ? step : 1;
     if (tx >= g.minus_x0 && tx <= g.minus_x1) {
-        return clamp_int(cur_val - step, min_val, max_val);
+        return clamp_int(cur_val - s, min_val, max_val);
     }
     if (tx >= g.plus_x0 && tx <= g.plus_x1) {
-        return clamp_int(cur_val + step, min_val, max_val);
+        return clamp_int(cur_val + s, min_val, max_val);
     }
     if (tx >= g.track_x0 && tx <= g.track_x1) {
         int w = g.track_x1 - g.track_x0;
         if (w <= 0) return cur_val;
         int raw = min_val + ((tx - g.track_x0) * (max_val - min_val) + w / 2) / w;
-        if (step > 1) {
-            raw = min_val + ((raw - min_val + step / 2) / step) * step;
+        if (s > 1) {
+            raw = min_val + ((raw - min_val + s / 2) / s) * s;
         }
         return clamp_int(raw, min_val, max_val);
     }
@@ -176,7 +186,7 @@ inline DeviceKind parse_kind(char c)
     }
 }
 
-/* Parses a single compact CSV line: "i,k,n,o,p,K" */
+/* Parses a single compact CSV line: "i,k,n,o,p,K" (supports RFC-4180 quoted fields) */
 inline bool parse_csv_line(const char *line, Device &out)
 {
     if (!line || !line[0]) return false;
@@ -184,8 +194,34 @@ inline bool parse_csv_line(const char *line, Device &out)
     const char *p = line;
     const char *fields[6] = {};
     size_t flens[6] = {};
+    bool fquoted[6] = {};
     int f = 0;
     while (f < 6) {
+        if (*p == '"') {
+            fquoted[f] = true;
+            ++p;
+            fields[f] = p;
+            const char *q = p;
+            while (*q != '\0') {
+                if (*q == '"') {
+                    if (q[1] == '"') {
+                        q += 2;
+                        continue;
+                    }
+                    break;
+                }
+                ++q;
+            }
+            if (*q != '"') return false; /* unterminated quote */
+            flens[f] = static_cast<size_t>(q - p);
+            p = q + 1;
+            ++f;
+            if (*p == ',') {
+                ++p;
+                continue;
+            }
+            break;
+        }
         fields[f] = p;
         const char *comma = strchr(p, ',');
         if (!comma) {
@@ -206,15 +242,37 @@ inline bool parse_csv_line(const char *line, Device &out)
     tmp.kind = parse_kind(fields[1][0]);
 
     char raw_name[64] = {};
-    size_t nm_n = flens[2] < sizeof(raw_name) - 1 ? flens[2] : sizeof(raw_name) - 1;
-    memcpy(raw_name, fields[2], nm_n);
-    raw_name[nm_n] = '\0';
+    size_t nm_out = 0;
+    for (size_t i = 0; i < flens[2] && nm_out + 1 < sizeof(raw_name); ++i) {
+        if (fquoted[2] && fields[2][i] == '"' && i + 1 < flens[2] && fields[2][i + 1] == '"') {
+            raw_name[nm_out++] = '"';
+            ++i;
+        } else {
+            raw_name[nm_out++] = fields[2][i];
+        }
+    }
+    raw_name[nm_out] = '\0';
     copy_utf8_safe(tmp.name, sizeof(tmp.name), raw_name);
 
     tmp.on = (fields[3][0] == '1' || fields[3][0] == 't' || fields[3][0] == 'T');
-    tmp.pct = static_cast<int16_t>(clamp_int(atoi(fields[4]), 0, 100));
-    if (f >= 6 && flens[5] > 0) {
-        tmp.aux = static_cast<int16_t>(clamp_int(atoi(fields[5]), 0, 10000));
+    int pct_v = 0;
+    if (flens[4] > 0 && flens[4] < 16) {
+        char pct_buf[16];
+        std::memcpy(pct_buf, fields[4], flens[4]);
+        pct_buf[flens[4]] = '\0';
+        tmp.pct = muse_eink_util::parse_strict_int(pct_buf, &pct_v, 0, 100)
+                      ? static_cast<int16_t>(pct_v) : 0;
+    } else {
+        tmp.pct = 0;
+    }
+    if (f >= 6 && flens[5] > 0 && flens[5] < 16) {
+        char aux_buf[16];
+        std::memcpy(aux_buf, fields[5], flens[5]);
+        aux_buf[flens[5]] = '\0';
+        int aux_v = 0;
+        if (muse_eink_util::parse_strict_int(aux_buf, &aux_v, 0, 10000)) {
+            tmp.aux = static_cast<int16_t>(aux_v);
+        }
     }
     out = tmp;
     return true;

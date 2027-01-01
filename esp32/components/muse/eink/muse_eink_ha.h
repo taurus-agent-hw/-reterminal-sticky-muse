@@ -15,5 +15,6 @@ bool ha_is_open(void);
 void ha_screen(Screen &screen);
 bool ha_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us);
 bool ha_tick(void);
+bool ha_has_token(void);
 
 }  // namespace muse_eink

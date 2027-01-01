@@ -149,11 +149,13 @@ static uint8_t *read_all(const char *path, size_t max, size_t *len) {
 
 // The whole file or nothing: written beside it, then renamed over it.
 static bool write_all(const char *path, const void *data, size_t len) {
+    if (!path || (!data && len > 0)) return false;
     char tmp[240];
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    int tn = snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp)) return false;
     FILE *f = fopen(tmp, "wb");
     if (!f) return false;
-    bool ok = fwrite(data, 1, len, f) == len && fflush(f) == 0 && fsync(fileno(f)) == 0;
+    bool ok = (len == 0 || fwrite(data, 1, len, f) == len) && fflush(f) == 0 && fsync(fileno(f)) == 0;
     ok = fclose(f) == 0 && ok;
     if (!ok || rename(tmp, path) != 0) {
         remove(tmp);

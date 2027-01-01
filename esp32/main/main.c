@@ -48,6 +48,7 @@
 #include "driver/gpio.h"
 #include "esp_rom_sys.h"
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
+#include "nvs_flash.h"
 #include "sticky_env_rtc.h"
 #endif
 
@@ -57,7 +58,9 @@ static void sticky_power_hold(void) {
         .mode = GPIO_MODE_OUTPUT,
     };
     ESP_ERROR_CHECK(gpio_config(&output));
+    gpio_deep_sleep_hold_dis();
     ESP_ERROR_CHECK(gpio_hold_dis(GPIO_NUM_45));
+    ESP_ERROR_CHECK(gpio_hold_dis(GPIO_NUM_46));
     ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_45, 1));
     ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_46, 0));
     esp_rom_delay_us(10);
@@ -108,6 +111,14 @@ void app_main(void) {
 #endif
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
     sticky_release_sleep_holds();
+    /* Initialize NVS before ds_clock boot check so deep-sleep settings are readable on timer wake. */
+    {
+        esp_err_t nvs_err = nvs_flash_init();
+        if (nvs_err == ESP_ERR_NVS_NO_FREE_PAGES || nvs_err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+            ESP_LOGW("link.main", "NVS init needs erase (%s)", esp_err_to_name(nvs_err));
+            if (nvs_flash_erase() == ESP_OK) nvs_flash_init();
+        }
+    }
     if (muse_eink_sticky_ds_clock_boot_check()) {
         return;
     }

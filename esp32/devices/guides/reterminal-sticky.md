@@ -1,4 +1,4 @@
-# Seeed reTerminal Sticky (Muse Sticky v2.9.66)
+# Seeed reTerminal Sticky (Muse Sticky v3.0.53)
 
 3.97" 480x800 4-gray E-Ink gadget (ESP32-S3, 32MB Flash, 8MB PSRAM, touch, PDM mic, GPIO48 buzzer, SHT40, microSD) with Zhuyin IME & local history.
 
@@ -14,9 +14,29 @@
 - `device.ctrl`: `action=find|time|reboot|sleep|log|selftest` (`seconds`, `ts`, `delay_s`, `confirm=true`, `lines`, `level=I|W|E`).
 - `backup.op`: `action=export|import` (`path`). `sensors.op`: `action=history|config` (`hours`, `interval_s`, `alert_temp`, `alert_humidity`).
 - `audio.play`: `action=beep|tone|stop` (`pattern`, `freq_hz`, `duration_ms`, `volume`). `voice.configure`: `buzzer_muted`.
-- `ha.op`: `action=list|control` (`target`, `op=on|off|toggle|set`, `pct`, `kelvin=1700..6500`); `list` returns compact CSV `i,k,n,o,p,K`.
+- `ha.op`: `action=list|control` (`target=0..7|entity|label`, `op=on|off|toggle|set`, `pct`, `kelvin=1700..6500`); `list` returns compact CSV `i,k,n,o,p,K`.
+- `stocks.op`: `action=ls|patch`; `op=add|remove|clear|replace|tab|page|refresh` (`tab=0..2`, `id`, `s`, `n`, `note`, `label`, `order`, `visible`, `confirm=true`, `items`).
+- `notes.op`: `action=ls|get|patch` (`id=0..3`, `op=set|add|del|chk|clr`, `t`, `m=T|I`, `b`, `v`, `line`, `force`, `open`, `r`).
+- `quiz.op`: `action=load|start|status|result|clear` (`data` CSV header `id|title|n[|v=1|s=1|who=...]` + 7-col rows `q|o1|o2|o3|o4|ans|hint`, `ans=0..3` **0-based** e.g. `0`=option 1, `id`, `confirm=true`).
+- `pomo.ctrl`: `op=status|start|pause|stop|reset|set` (`mode=0..2`, `min=1..180`, `task`).
 - Core: `device.status`, `device.health`, `device.discover` (policy-gated), `storage.info`, `sensors.read`, `net.status`.
 
 ## Controls & Limits
 - AI btn (GPIO4): talk/wake. Up/Down (GPIO5/6): flip pages, pin wallpaper, or return home.
-- Active Wi-Fi required; Deep Sleep Clock is offline. Piezo buzzer only (no speaker).
+- Active Wi-Fi required; Deep Sleep Clock is offline. Piezo buzzer only (no speaker). `muse_apps` WASM is not supported on E-Ink.
+
+## display.text Markdown Subset (`body` <= 2KB)
+Plain text without symbols renders unchanged; unclosed/unknown syntax prints literally. History stores raw Markdown and re-renders on replay.
+| Syntax | Effect |
+| --- | --- |
+| `# text` / `## text` | H1 (`28px` bold) / H2 (`20px` bold) |
+| `**text**` | Bold (double-strike) |
+| `*text*` | Italic (rendered as DarkGray + subtle underline; no italic CJK font) |
+| `- text` / `1. text` | Bullet dot / numbered list with indent |
+| `> text` | Blockquote (left bar + indent + DarkGray) |
+| `---` | Horizontal divider |
+| `` `text` `` | Inline code (`16px` light-gray pill) |
+| `~~text~~` | Strikethrough |
+
+Example: `# 標題\n**粗體**和*斜體*混排\n- 項目一\n> 引言\n---\n普通文字`
+`history.op` push-image items render cached `.g4` directly (UX-2) with text fallback if missing.

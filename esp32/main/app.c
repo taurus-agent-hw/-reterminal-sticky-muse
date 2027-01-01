@@ -3949,6 +3949,10 @@ static cJSON *sticky_device_status_command(void) {
 
 static cJSON *sticky_ok_payload(cJSON *payload) {
     cJSON *res = cJSON_CreateObject();
+    if (!res) {
+        if (payload) cJSON_Delete(payload);
+        return NULL;
+    }
     cJSON_AddBoolToObject(res, "ok", true);
     if (payload) cJSON_AddItemToObject(res, "payload", payload);
     return res;
@@ -4082,8 +4086,8 @@ static cJSON *sticky_handle_p12(const char *command, cJSON *params) {
         if (sticky_wants_json_format(params)) {
             cJSON_AddItemToObject(pl, "items", arr);
         } else {
-            static const char *const kCols[] = {"name", "type", "size"};
-            char *csv = sticky_array_to_compact_csv(arr, "name,type,size", kCols, 3);
+            static const char *const kCols[] = {"name", "is_dir", "size"};
+            char *csv = sticky_array_to_compact_csv(arr, "name,is_dir,size", kCols, 3);
             cJSON_Delete(arr);
             cJSON_AddStringToObject(pl, "csv", csv ? csv : "");
             if (csv) free(csv);
@@ -4426,6 +4430,12 @@ static cJSON *sticky_handle_p12(const char *command, cJSON *params) {
         if (!res) return command_error(ecode ? ecode : "unavailable", emsg ? emsg : "notes patch failed");
         return sticky_ok_payload(res);
     }
+    if (strncmp(command, "quiz.", 5) == 0) {
+        const char *ecode = NULL, *emsg = NULL;
+        cJSON *res = muse_eink_quiz_op_json(command + 5, params, &ecode, &emsg);
+        if (!res) return command_error(ecode ? ecode : "unavailable", emsg ? emsg : "quiz op failed");
+        return sticky_ok_payload(res);
+    }
     if (strcmp(command, "stocks.ls") == 0) {
         const char *ecode = NULL, *emsg = NULL;
         cJSON *res = muse_eink_stocks_ls_json(params, &ecode, &emsg);
@@ -4534,7 +4544,7 @@ static cJSON *on_ws_command(
         strcmp(command, "display.ctrl") == 0 || strcmp(command, "device.ctrl") == 0 ||
         strcmp(command, "config.op") == 0 || strcmp(command, "backup.op") == 0 ||
         strcmp(command, "sensors.op") == 0 || strcmp(command, "ha.op") == 0 ||
-        strcmp(command, "stocks.op") == 0 || strcmp(command, "notes.op") == 0) {
+        strcmp(command, "stocks.op") == 0 || strcmp(command, "notes.op") == 0 || strcmp(command, "quiz.op") == 0) {
         cJSON *act_item = params ? cJSON_GetObjectItem(params, "action") : NULL;
         const char *act = (cJSON_IsString(act_item) && act_item->valuestring && act_item->valuestring[0])
                               ? act_item->valuestring
@@ -4604,6 +4614,13 @@ static cJSON *on_ws_command(
                 return command_error("invalid_param", "notes.op requires action=ls|get|patch");
             }
             snprintf(sticky_op_buf, sizeof(sticky_op_buf), "notes.%s", act);
+        } else if (strcmp(command, "quiz.op") == 0) {
+            if (!act || (strcmp(act, "load") != 0 && strcmp(act, "start") != 0 &&
+                         strcmp(act, "status") != 0 && strcmp(act, "result") != 0 &&
+                         strcmp(act, "clear") != 0)) {
+                return command_error("invalid_param", "quiz.op requires action=load|start|status|result|clear");
+            }
+            snprintf(sticky_op_buf, sizeof(sticky_op_buf), "quiz.%s", act);
         } else if (strcmp(command, "sensors.op") == 0) {
             if (!act || (strcmp(act, "history") != 0 && strcmp(act, "config") != 0)) {
                 return command_error("invalid_param", "sensors.op requires action=history|config");

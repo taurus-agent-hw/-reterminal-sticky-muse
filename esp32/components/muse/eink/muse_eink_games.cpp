@@ -14,6 +14,7 @@
  */
 
 #include "muse_eink_games.h"
+#include "muse_eink_otadata.h"
 extern "C" {
 #include "muse_state.h"
 #if CONFIG_PM_ENABLE
@@ -27,6 +28,7 @@ extern "C" {
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include "muse_eink_util.h"
 #include "esp_heap_caps.h"
 
 #include "esp_app_format.h"
@@ -119,7 +121,7 @@ static State2048 *s_2048_hist = nullptr;
 static State2048 *ensure_2048_hist(void)
 {
     if (!s_2048_hist) {
-        s_2048_hist = (State2048 *)heap_caps_calloc(16, sizeof(State2048), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        s_2048_hist = (State2048 *)muse_eink_util::psram_calloc(16, sizeof(State2048));
     }
     return s_2048_hist;
 }
@@ -254,62 +256,14 @@ static void note_refresh(bool clean = false)
 {
     if (clean || ++s_partial_cnt >= 16) {
         s_partial_cnt = 0;
-        request_draw();
+        request_clean_refresh();
     } else {
         request_draw();
     }
 }
 
 /* --- Plan A: Taurus CrossPlay ota_2 Dual-Boot Detection & Switch --- */
-static esp_err_t write_otadata_direct(const esp_partition_t *part)
-{
-    if (!part) return ESP_ERR_INVALID_ARG;
-    const esp_partition_t *otadata = esp_partition_find_first(
-        ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_OTA, nullptr);
-    if (!otadata) return ESP_ERR_NOT_FOUND;
-
-    uint32_t ota_count = 0;
-    uint32_t target_idx = UINT32_MAX;
-    esp_partition_iterator_t it = esp_partition_find(
-        ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, nullptr);
-    while (it != nullptr) {
-        const esp_partition_t *p = esp_partition_get(it);
-        if (p && p->subtype >= ESP_PARTITION_SUBTYPE_APP_OTA_0 &&
-            p->subtype < ESP_PARTITION_SUBTYPE_APP_OTA_MAX) {
-            if (p->address == part->address) {
-                target_idx = ota_count;
-            }
-            ++ota_count;
-        }
-        it = esp_partition_next(it);
-    }
-    if (ota_count == 0 || target_idx == UINT32_MAX) {
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    esp_err_t err = esp_partition_erase_range(otadata, 0, otadata->size);
-    if (err != ESP_OK) return err;
-
-    esp_ota_select_entry_t entry{};
-    memset(&entry, 0xFF, sizeof(entry));
-    entry.ota_seq = target_idx + 1;
-    entry.ota_state = ESP_OTA_IMG_VALID;
-    entry.crc = esp_rom_crc32_le(UINT32_MAX, reinterpret_cast<const uint8_t *>(&entry.ota_seq), sizeof(entry.ota_seq));
-    return esp_partition_write(otadata, 0, &entry, sizeof(entry));
-}
-
-static bool ota2_is_valid(char *ver_out, size_t cap)
-{
-    const esp_partition_t *p = esp_partition_find_first(
-        ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_1, nullptr);
-    if (!p) return false;
-    esp_app_desc_t desc{};
-    if (esp_ota_get_partition_description(p, &desc) == ESP_OK && desc.magic_word == ESP_APP_DESC_MAGIC_WORD) {
-        if (ver_out && cap > 0) snprintf(ver_out, cap, "%.24s", desc.project_name);
-        return true;
-    }
-    return false;
-}
+using muse_eink::write_otadata_direct;
 
 static void launch_crossplay_ota2(void)
 {
@@ -347,6 +301,7 @@ static void espnow_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data,
     if (info->src_addr) memcpy(s_rx_src_q[head], info->src_addr, 6);
     else memset(s_rx_src_q[head], 0, 6);
     s_rx_head.store(next, std::memory_order_release);
+    request_draw(); /* Wake ui_task immediately instead of waiting on IDLE sleep */
 }
 
 static void espnow_apply_tx_power(bool boost)
@@ -368,6 +323,7 @@ static bool s_espnow_pm_held = false;
 
 static void espnow_stop(void)
 {
+    s_espnow_idle_paused = false;
     if (!s_espnow_active) return;
     esp_now_unregister_recv_cb();
     esp_now_deinit();
@@ -387,6 +343,7 @@ static void espnow_stop(void)
     s_peer_connected = false;
     s_peer_reconnecting = false;
     s_pending_move_active = false;
+    s_bs_wait_ack = false;
     s_undo_wait_ack = false;
     s_undo_prompt_open = false;
     s_last_peer_seq = 0;
@@ -984,7 +941,7 @@ static bool reveal_ms_cell(int r0, int c0, uint8_t player)
     return true;
 }
 
-static bool tap_ms_cell(int r, int c, uint8_t player, bool allow_flag)
+static bool tap_ms_cell(int r, int c, uint8_t player, bool force_flag)
 {
     if (s_ms_result != 0 || r < 0 || r >= kMsN || c < 0 || c >= kMsN) return false;
     if (s_ms_state[r][c] == 1 && s_ms_adj[r][c] > 0) {
@@ -1015,7 +972,7 @@ static bool tap_ms_cell(int r, int c, uint8_t player, bool allow_flag)
         }
         return false;
     }
-    if (allow_flag && s_ms_flag_mode) {
+    if (force_flag) {
         if (s_ms_state[r][c] == 0) s_ms_state[r][c] = 2;
         else if (s_ms_state[r][c] == 2) s_ms_state[r][c] = 0;
         return false; /* Flagging doesn't consume turn or send move */
@@ -1114,7 +1071,7 @@ static void ai_bs_fire(void)
             tr = cand_r[idx]; tc = cand_c[idx];
         }
     }
-    if (tr >= 0) {
+    if (tr >= 0 && tr < kBsN && tc >= 0 && tc < kBsN) {
         s_bs_last_x[1] = (int8_t)tc;
         s_bs_last_y[1] = (int8_t)tr;
         if (s_bs_ship[0][tr][tc] != 0) {
@@ -1259,6 +1216,7 @@ void games_open(void)
 
 void games_close(void)
 {
+    if (!s_open) return;
     espnow_stop();
     s_open = false;
     s_view = GameView::Hub;
@@ -1269,28 +1227,6 @@ void games_close(void)
 bool games_is_open(void) { return s_open; }
 
 /* --- Drawing Helpers --- */
-static void draw_toolbar(freeink::ui::DisplayTarget *t, int y0, int h,
-                         const char *b0, bool b0_inv,
-                         const char *b1, bool b1_inv,
-                         const char *b2, bool b2_inv)
-{
-    const Paint black = Paint::solid(Color::Black);
-    const Paint white = Paint::solid(Color::White);
-    const int lh20 = line_height(FONT_M20);
-    t->fill(Rect{0, (int16_t)y0, (int16_t)g_w, 1}, black);
-
-    const char *lbls[3] = {b0, b1, b2};
-    bool invs[3] = {b0_inv, b1_inv, b2_inv};
-    int cnt = (b2 && b2[0]) ? 3 : ((b1 && b1[0]) ? 2 : 1);
-    int bw = g_w / cnt;
-    for (int i = 0; i < cnt; ++i) {
-        Rect r{(int16_t)(i * bw), (int16_t)(y0 + 1), (int16_t)bw, (int16_t)(h - 1)};
-        t->fill(r, invs[i] ? black : white);
-        draw_text_centered(r.x + r.width / 2, r.y + (r.height - lh20) / 2, FONT_M20,
-                           lbls[i], invs[i] ? Color::White : Color::Black);
-        if (i > 0) t->fill(Rect{r.x, (int16_t)(y0 + 8), 1, (int16_t)(h - 16)}, black);
-    }
-}
 
 static void draw_mem_symbol(freeink::ui::DisplayTarget *t, int cx, int cy, int sz, uint8_t val)
 {
@@ -1331,13 +1267,6 @@ static void draw_mem_symbol(freeink::ui::DisplayTarget *t, int cx, int cy, int s
             t->fill(Rect{(int16_t)(cx - 5), (int16_t)(cy - 5), 10, 10}, white, 5);
             break;
     }
-}
-
-static const char *mode_btn_text(void)
-{
-    if (s_mode == PlayMode::VsAi) return "模式:單人";
-    if (s_mode == PlayMode::Local2P) return "模式:雙人";
-    return mode_label(s_mode);
 }
 
 struct HubLayout {
@@ -1448,9 +1377,6 @@ void games_screen(Screen &screen)
         }
         t->fill(Rect{0, (int16_t)(my + mh), (int16_t)g_w, 1}, black);
 
-        char ota2_ver[32] = "";
-        const bool has_ota2 = ota2_is_valid(ota2_ver, sizeof(ota2_ver));
-
         struct HubItem { const char *title; const char *sub; };
         static constexpr HubItem items[6] = {
             {"1. 四子棋", "7x6 單雙人 / 雙機連線"},
@@ -1478,13 +1404,16 @@ void games_screen(Screen &screen)
             }
         }
 
-        (void)has_ota2; /* CrossPlay dual-boot launcher moved to Muse Toolbox */
-
         if (s_notice[0]) {
             draw_wrapped(16, hub.footer_y, g_w - 32, FONT_M20, s_notice, 2, 4, false, Color::Black);
         } else {
-            draw_text_centered(g_w / 2, hub.footer_y + 10, FONT_M20,
-                               "全部 6 款均支援上方「單人 / 雙人 / 開房 / 加入」", Color::Black);
+            if (g_w < 600) {
+                draw_wrapped(16, hub.footer_y + 4, g_w - 32, FONT_M16,
+                             "全部 6 款均支援上方「單人 / 雙人 / 開房 / 加入」", 2, 2, false, Color::Black);
+            } else {
+                draw_text_centered(g_w / 2, hub.footer_y + 10, FONT_M20,
+                                   "全部 6 款均支援上方「單人 / 雙人 / 開房 / 加入」", Color::Black);
+            }
         }
         return;
     }
@@ -1781,6 +1710,8 @@ void games_screen(Screen &screen)
 
         if (has_toast) {
             draw_text_centered(g_w / 2, status_y, FONT_M20, s_game_toast, Color::Black);
+        } else if (s_ms_result != 0) {
+            draw_text_centered(g_w / 2, status_y, FONT_M20, status, Color::Black);
         } else {
             draw_text(16, status_y, FONT_M20, status, Color::Black);
             /* Compact Flag Mode Pill on right side of status row */
@@ -1843,14 +1774,36 @@ void games_screen(Screen &screen)
             int opp_idx = (s_mode == PlayMode::Local2P) ? (1 - me_idx) : 1;
 
             char status[96] = {};
-            if (s_bs_winner == 1) snprintf(status, sizeof(status), "%s獲得勝利！", s_mode == PlayMode::VsAi ? "你" : "玩家一");
-            else if (s_bs_winner == 2) snprintf(status, sizeof(status), "%s獲得勝利！", s_mode == PlayMode::VsAi ? "電腦" : "玩家二");
+            if (s_bs_winner != 0) {
+                const char *winner_lbl = "玩家一";
+                if (s_mode == PlayMode::VsAi) {
+                    winner_lbl = (s_bs_winner == 1) ? "你" : "電腦";
+                } else if (is_nearby) {
+                    const uint8_t my_p = (s_mode == PlayMode::NearbyHost) ? 1 : 2;
+                    winner_lbl = (s_bs_winner == my_p) ? "你" : "對手";
+                } else {
+                    winner_lbl = (s_bs_winner == 1) ? "玩家一" : "玩家二";
+                }
+                snprintf(status, sizeof(status), "%s獲得勝利！", winner_lbl);
+            }
             else if (s_bs_wait_ack) snprintf(status, sizeof(status), "砲火傳送中，等待對方回報...");
             else if (s_mode == PlayMode::Local2P && s_bs_wait_pass) snprintf(status, sizeof(status), "本輪開火完成，請點下方「換手」交給對方");
             else if (!is_my_turn()) snprintf(status, sizeof(status), "%s | 等待對方開火...", mode_label(s_mode));
-            else if (s_bs_moves[me_idx] == 0) snprintf(status, sizeof(status), "玩家%s：點擊敵方海域開火（••• 可重排艦隊）", (me_idx == 0) ? "一" : "二");
-            else snprintf(status, sizeof(status), "%s | 輪到玩家%s | 命中 %d/%d", mode_label(s_mode),
-                          (me_idx == 0) ? "一" : "二", s_bs_hits[me_idx], kBsTotalCells);
+            else if (s_bs_moves[me_idx] == 0) {
+                if (is_nearby || s_mode == PlayMode::VsAi) {
+                    snprintf(status, sizeof(status), "點擊敵方海域開火（••• 可重排艦隊）");
+                } else {
+                    snprintf(status, sizeof(status), "玩家%s：點擊敵方海域開火（••• 可重排艦隊）", (me_idx == 0) ? "一" : "二");
+                }
+            } else {
+                if (is_nearby || s_mode == PlayMode::VsAi) {
+                    snprintf(status, sizeof(status), "%s | 輪到你 | 命中 %d/%d", mode_label(s_mode),
+                             s_bs_hits[me_idx], kBsTotalCells);
+                } else {
+                    snprintf(status, sizeof(status), "%s | 輪到玩家%s | 命中 %d/%d", mode_label(s_mode),
+                             (me_idx == 0) ? "一" : "二", s_bs_hits[me_idx], kBsTotalCells);
+                }
+            }
             draw_status_or_toast(status);
 
             const bool bs_land = (g_w > g_h);
@@ -2075,7 +2028,9 @@ bool games_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us)
 {
     if (!s_open) return false;
     s_last_activity_us = esp_timer_get_time();
-    if (s_espnow_idle_paused && (s_mode == PlayMode::NearbyHost || s_mode == PlayMode::NearbyJoin)) {
+    const int hdr_h_early = (g_w > g_h) ? 40 : 48;
+    const bool is_back_area = toolbox_kbd::hit_header_back(x, y, hdr_h_early);
+    if (!is_back_area && s_espnow_idle_paused && (s_mode == PlayMode::NearbyHost || s_mode == PlayMode::NearbyJoin)) {
         if (espnow_start()) {
             s_peer_reconnecting = true;
             set_game_toast("正在自動喚醒連線...");
@@ -2090,11 +2045,13 @@ bool games_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us)
         s_touch_down_valid = true;
     }
 
-    if (s_view == GameView::Game2048 && !is_move && !s_menu_open && !s_undo_prompt_open) {
+    if (s_view == GameView::Game2048 && !is_move && !s_menu_open && !s_undo_prompt_open && !s_undo_wait_ack) {
         if (down) {
-            s_swipe_active = true;
-            s_swipe_x0 = x;
-            s_swipe_y0 = y;
+            if (y > hdr_h_early) {
+                s_swipe_active = true;
+                s_swipe_x0 = x;
+                s_swipe_y0 = y;
+            }
         } else if (s_swipe_active) {
             s_swipe_active = false;
             int dx = x - s_swipe_x0, dy = y - s_swipe_y0;
@@ -2257,7 +2214,7 @@ bool games_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us)
                 s_view = GameView::Hub;
                 navigation_changed();
                 note_refresh(true);
-            } else if (!s_menu_confirm_mode && (s_hist_len > 0 || s_2048_hist_len > 0 || s_bs_moves[0] > 0 || s_mem_moves > 0)) {
+            } else if (!s_menu_confirm_mode && (s_hist_len > 0 || s_2048_hist_len > 0 || s_ms_placed || s_bs_moves[0] > 0 || s_mem_moves > 0)) {
                 s_menu_confirm_mode = true;
                 s_menu_confirm_reset = false;
                 note_refresh(false);
@@ -2520,12 +2477,8 @@ bool games_tick(void)
         s_switching_ota2 = false;
         s_switch_target = nullptr;
         vTaskDelay(pdMS_TO_TICKS(500));
-        esp_err_t err = esp_ota_set_boot_partition(p);
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "esp_ota_set_boot_partition(%s) returned %s, using direct otadata switch",
-                     p->label, esp_err_to_name(err));
-            err = write_otadata_direct(p);
-        }
+        /* P0-8: write ESP_OTA_IMG_VALID directly so bootloader never rolls back ota_1 */
+        esp_err_t err = write_otadata_direct(p);
         if (err == ESP_OK) {
             esp_restart();
         } else {
@@ -2544,16 +2497,15 @@ bool games_tick(void)
             return true;
         }
     }
-    if (s_view == GameView::Hub || !s_espnow_active) return false;
+    const int64_t now = esp_timer_get_time();
     bool redraw = false;
 
-    const int64_t now = esp_timer_get_time();
-
-    /* Toast expiry check */
+    /* Toast expiry check (also runs in single-player modes) */
     if (s_game_toast[0] && now >= s_toast_until_us) {
         s_game_toast[0] = '\0';
         redraw = true;
     }
+    if (s_view == GameView::Hub || !s_espnow_active) return redraw;
 
     /* Undo request timeout (12s) */
     if ((s_undo_wait_ack || (s_undo_prompt_open && (s_mode == PlayMode::NearbyHost || s_mode == PlayMode::NearbyJoin))) &&
@@ -2591,6 +2543,8 @@ bool games_tick(void)
         if ((now - s_last_rx_us) >= 18000000LL) {
             s_peer_connected = false;
             s_peer_reconnecting = true;
+            s_bs_wait_ack = false;
+            s_pending_move_active = false;
             s_last_beacon_us = 0;
             redraw = true;
         }
@@ -2627,12 +2581,12 @@ bool games_tick(void)
         uint8_t rx_src[6];
         memcpy(rx_src, s_rx_src_q[tail], 6);
         s_rx_tail.store((uint8_t)((tail + 1u) % kRxQueueCap), std::memory_order_release);
+        if (s_peer_connected && memcmp(rx_src, s_peer_mac, 6) != 0) {
+            continue;
+        }
         if (pkt.msg_type != 9 && pkt.msg_type != 10) {
             muse_state_poke();
             s_last_activity_us = now;
-        }
-        if (s_peer_connected && pkt.msg_type != 1 && pkt.msg_type != 2 && memcmp(rx_src, s_peer_mac, 6) != 0) {
-            continue;
         }
         if (pkt.game_id == (uint8_t)s_view) {
             s_last_rx_us = now;
@@ -2646,6 +2600,7 @@ bool games_tick(void)
                 bool was_reconn = s_peer_reconnecting;
                 s_peer_connected = true;
                 s_peer_reconnecting = false;
+                s_last_peer_seq = 0;
                 s_last_ping_us = now;
                 espnow_send(2, was_reconn ? 1 : 0);
                 if (was_reconn) set_game_toast("已自動重新連線！");
@@ -2660,6 +2615,7 @@ bool games_tick(void)
                 bool was_reconn = s_peer_reconnecting || (pkt.x == 1);
                 s_peer_connected = true;
                 s_peer_reconnecting = false;
+                s_last_peer_seq = 0;
                 s_last_ping_us = now;
                 if (!was_reconn) {
                     /* Host pushes initial synchronized RNG/deck for 2048, Minesweeper, Memory */
@@ -2686,51 +2642,78 @@ bool games_tick(void)
                     s_last_peer_seq = pkt.seq;
                 }
                 if (s_view == GameView::ConnectFour) {
-                    apply_c4_move(pkt.x, opp);
-                    s_preview_x = -1;
+                    if (opp == s_turn) {
+                        apply_c4_move(pkt.x, opp);
+                        s_preview_x = -1;
+                    }
                 } else if (s_view == GameView::Gomoku) {
-                    apply_gm_move(pkt.x, pkt.y, opp);
-                    s_preview_x = -1;
-                    s_preview_y = -1;
+                    if (opp == s_turn) {
+                        apply_gm_move(pkt.x, pkt.y, opp);
+                        s_preview_x = -1;
+                        s_preview_y = -1;
+                    }
                 } else if (s_view == GameView::Game2048) {
-                    if (pkt.seed) s_2048_rng = pkt.seed;
-                    move_2048(pkt.x, opp);
+                    if (opp == s_turn) {
+                        if (pkt.seed) s_2048_rng = pkt.seed;
+                        move_2048(pkt.x, opp);
+                    }
                 } else if (s_view == GameView::Minesweeper) {
-                    if (!s_ms_placed && pkt.seed) s_ms_seed = pkt.seed;
-                    tap_ms_cell(pkt.y, pkt.x, opp, false);
+                    if (opp == s_turn) {
+                        if (!s_ms_placed && pkt.seed) s_ms_seed = pkt.seed;
+                        tap_ms_cell(pkt.y, pkt.x, opp, false);
+                    }
                 } else if (s_view == GameView::Battleship) {
                     /* Opponent fired at (pkt.x, pkt.y) on my fleet s_bs_ship[0] */
                     int col = pkt.x, row = pkt.y;
-                    if (s_bs_winner == 0 && col < kBsN && row < kBsN) {
-                        uint8_t hit_id = s_bs_ship[0][row][col];
-                        if (hit_id != 0) {
-                            if (s_bs_shot[0][row][col] != 2) ++s_bs_hits[1];
-                            s_bs_shot[0][row][col] = 2;
-                        } else {
-                            s_bs_shot[0][row][col] = 1;
+                    if (col >= 0 && col < kBsN && row >= 0 && row < kBsN) {
+                        if (s_bs_shot[0][row][col] != 0) {
+                            /* Retransmit ACK for an already-processed shot without modifying s_turn */
+                            uint8_t hit_id = s_bs_ship[0][row][col];
+                            bool sunk = (hit_id != 0) && bs_ship_sunk(s_bs_ship[0], s_bs_shot[0], hit_id);
+                            bool all_sunk = (s_bs_hits[1] >= kBsTotalCells);
+                            uint32_t ack_flags = (uint32_t)hit_id | (sunk ? 0x100u : 0u) | (all_sunk ? 0x200u : 0u);
+                            espnow_send(5, (uint8_t)col, (uint8_t)row, ack_flags);
+                        } else if (s_bs_winner == 0 && opp == s_turn) {
+                            uint8_t hit_id = s_bs_ship[0][row][col];
+                            if (hit_id != 0) {
+                                if (s_bs_shot[0][row][col] != 2) ++s_bs_hits[1];
+                                s_bs_shot[0][row][col] = 2;
+                            } else {
+                                s_bs_shot[0][row][col] = 1;
+                            }
+                            bool sunk = (hit_id != 0) && bs_ship_sunk(s_bs_ship[0], s_bs_shot[0], hit_id);
+                            bool all_sunk = (s_bs_hits[1] >= kBsTotalCells);
+                            if (all_sunk) s_bs_winner = (s_mode == PlayMode::NearbyHost) ? 2 : 1;
+                            else s_turn = (s_mode == PlayMode::NearbyHost) ? 1 : 2;
+                            uint32_t ack_flags = (uint32_t)hit_id | (sunk ? 0x100u : 0u) | (all_sunk ? 0x200u : 0u);
+                            espnow_send(5, (uint8_t)col, (uint8_t)row, ack_flags);
                         }
-                        bool sunk = (hit_id != 0) && bs_ship_sunk(s_bs_ship[0], s_bs_shot[0], hit_id);
-                        bool all_sunk = (s_bs_hits[1] >= kBsTotalCells);
-                        if (all_sunk) s_bs_winner = (s_mode == PlayMode::NearbyHost) ? 2 : 1;
-                        else s_turn = (s_mode == PlayMode::NearbyHost) ? 1 : 2;
-                        uint32_t ack_flags = (uint32_t)hit_id | (sunk ? 0x100u : 0u) | (all_sunk ? 0x200u : 0u);
-                        espnow_send(5, (uint8_t)col, (uint8_t)row, ack_flags);
                     }
                 } else if (s_view == GameView::Memory) {
-                    tap_mem_card(pkt.x, opp);
+                    if (opp == s_turn) {
+                        tap_mem_card(pkt.x, opp);
+                    }
                 }
                 redraw = true;
             } else if (pkt.msg_type == 4 && s_peer_connected) {
+                s_last_peer_seq = 0; /* P0-13: reset seq on new game */
+                s_pending_move_active = false;
+                s_bs_wait_ack = false;
+                s_undo_wait_ack = false;
+                s_undo_prompt_open = false;
                 if (s_view == GameView::Game2048) reset_2048(pkt.seed);
                 else if (s_view == GameView::Minesweeper) reset_ms(pkt.seed);
                 else if (s_view == GameView::Battleship) reset_bs();
+                else if (s_view == GameView::Memory) reset_mem(pkt.extra);
                 else if (s_view == GameView::ConnectFour || s_view == GameView::Gomoku) reset_board();
                 set_game_toast("對手已開啟新局");
                 redraw = true;
             } else if (pkt.msg_type == 5 && s_peer_connected && s_view == GameView::Battleship) {
                 /* BS_ACK from opponent for my shot at (pkt.x, pkt.y) */
                 int col = pkt.x, row = pkt.y;
-                if (s_bs_wait_ack && s_bs_winner == 0 && col < kBsN && row < kBsN) {
+                if (s_bs_wait_ack && s_bs_winner == 0 &&
+                    col < kBsN && row < kBsN &&
+                    col == (int)s_bs_ack_col && row == (int)s_bs_ack_row) {
                     uint8_t hit_id = (uint8_t)(pkt.seed & 0xFFu);
                     bool sunk = (pkt.seed & 0x100u) != 0;
                     bool all_sunk = (pkt.seed & 0x200u) != 0;
@@ -2750,12 +2733,21 @@ bool games_tick(void)
                 }
                 redraw = true;
             } else if (pkt.msg_type == 6 && s_peer_connected && s_view == GameView::Memory) {
+                s_last_peer_seq = 0; /* P0-13: reset seq on shuffle */
+                s_pending_move_active = false;
+                s_undo_wait_ack = false;
+                s_undo_prompt_open = false;
                 reset_mem(pkt.extra);
                 redraw = true;
             } else if (pkt.msg_type == 7 && s_peer_connected) {
-                s_undo_prompt_open = true;
-                s_undo_req_us = now;
-                redraw = true;
+                /* P0-13: validate undo support, history, and opponent quota */
+                const bool undo_ok = ((s_view == GameView::ConnectFour || s_view == GameView::Gomoku) && s_hist_len > 0) || (s_view == GameView::Game2048 && s_2048_hist_len > 0);
+                const uint8_t opp_idx = (s_mode == PlayMode::NearbyHost) ? 1 : 0;
+                if (undo_ok && s_undo_left[opp_idx] > 0) {
+                    s_undo_prompt_open = true;
+                    s_undo_req_us = now;
+                    redraw = true;
+                }
             } else if (pkt.msg_type == 8 && s_peer_connected && s_undo_wait_ack) {
                 s_undo_wait_ack = false;
                 if (pkt.x == 1) {

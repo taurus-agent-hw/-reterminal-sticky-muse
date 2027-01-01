@@ -95,9 +95,9 @@ if(CONFIG_MUSE_ENABLED)
         if(CONFIG_MUSE_BOARD_RETERMINAL_STICKY)
             list(APPEND srcs "eink/muse_eink_taurus_chat.cpp"
             "eink/muse_eink_games.cpp"
-            "eink/muse_eink_stocks.cpp" "eink/muse_eink_ha.cpp" "eink/muse_eink_toolbox.cpp" "eink/muse_eink_weather.cpp" "eink/muse_eink_notes.cpp" "eink/muse_eink_pomodoro.cpp"
+            "eink/muse_eink_stocks.cpp" "eink/muse_eink_ha.cpp" "eink/muse_eink_toolbox.cpp" "eink/muse_eink_weather.cpp" "eink/muse_eink_notes.cpp" "eink/muse_eink_pomodoro.cpp" "eink/muse_eink_quiz.cpp"
         "eink/muse_eink_calendar.cpp" "eink/muse_eink_tuner.cpp"
-            "eink/muse_sticky_push.cpp")
+            "eink/muse_sticky_push.cpp" "eink/muse_sd_worker.cpp" "eink/muse_nvs_store.cpp")
             if(NOT CONFIG_MUSE_EXTERNAL_STORAGE_ASSETS)
                 list(APPEND embed "eink/taurus/sticky_zhuyin_dict.bin")
             endif()
@@ -105,6 +105,12 @@ if(CONFIG_MUSE_ENABLED)
         # The LVGL UI's fonts, as the TTFs LVGL builds them from (eink/fonts/).
         if(NOT CONFIG_MUSE_EXTERNAL_STORAGE_ASSETS)
             list(APPEND embed "eink/fonts/montserrat.ttf" "eink/fonts/symbols.ttf" "eink/fonts/unscii.ttf")
+            if(CONFIG_MUSE_BOARD_RETERMINAL_STICKY AND CONFIG_MUSE_CJK_FONT)
+                if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/eink/fonts/sticky_cjk.otf")
+                    message(FATAL_ERROR "Missing eink/fonts/sticky_cjk.otf required for CONFIG_MUSE_CJK_FONT build. Restore from archive or local copy.")
+                endif()
+                list(APPEND embed "eink/fonts/sticky_cjk.otf")
+            endif()
         endif()
     else()
         # The LVGL UI: the face, home, menu, Settings, keypad and passcode screens. The v1.0 home's icon set and
@@ -141,7 +147,7 @@ if(CONFIG_MUSE_ENABLED)
     list(APPEND srcs "muse_chat_text.c")
     if(CONFIG_MUSE_CJK_FONT)
         list(APPEND srcs "fonts/muse_font_cjk_16.c")
-        if(CONFIG_MUSE_BOARD_RETERMINAL_STICKY)
+        if(CONFIG_MUSE_BOARD_RETERMINAL_STICKY AND NOT CONFIG_MUSE_UI_FREEINK)
             list(APPEND srcs "fonts/muse_font_cjk_hd_22.c")
             if(CONFIG_MUSE_CJK_HD_16)
                 list(APPEND srcs "fonts/muse_font_cjk_hd_16.c")
@@ -308,11 +314,7 @@ if(CONFIG_MUSE_ENABLED)
 # [PRUNED]         list(APPEND srcs "boards/board_vn_s3_183.c")
     elseif(CONFIG_MUSE_BOARD_AI_PASSPORT)
 # [PRUNED]         list(APPEND srcs "boards/board_ai_passport.c")
-    elseif(TARGET __idf_joltwallet__littlefs)
-    target_link_libraries(${COMPONENT_LIB} PRIVATE __idf_joltwallet__littlefs)
-endif()
-
-if(CONFIG_MUSE_BOARD_WXM_WG1200)
+    elseif(CONFIG_MUSE_BOARD_WXM_WG1200)
         # [PRUNED] non-sticky board WXM_WG1200
     elseif(CONFIG_MUSE_BOARD_WAVESHARE_P4_LCD35)
 # [PRUNED]         list(APPEND srcs "boards/board_waveshare_p4_lcd35.c")
@@ -432,6 +434,10 @@ idf_component_register(
     PRIV_REQUIRES ${muse_priv_requires}
 )
 
+if(TARGET __idf_joltwallet__littlefs)
+    target_link_libraries(${COMPONENT_LIB} PRIVATE __idf_joltwallet__littlefs)
+endif()
+
 if(CONFIG_MUSE_BOARD_WXM_WG1200)
     target_link_options(${COMPONENT_LIB} INTERFACE
         "-Wl,--wrap=nvs_flash_init"
@@ -449,7 +455,20 @@ if(CONFIG_MUSE_UI_FREEINK)
     # One framebuffer, the e-ink UI's DisplayTarget's: the panel's RAM keeps
     # the previous frame for fast refreshes (as FreeInk's samples build it).
     target_compile_definitions(${freeink_lib} PUBLIC "FREEINK_DEVICE_${CONFIG_MUSE_FREEINK_DEVICE}=1"
-                               "EINK_DISPLAY_SINGLE_BUFFER_MODE=1")
+                               "EINK_DISPLAY_SINGLE_BUFFER_MODE=1"
+                               "FREEINK_FONT_ENABLE_CFF=1"
+                               "FREEINK_FONT_ENABLE_AUTOHINT=1")
+    # Compile FreeInkFont's vendored FreeType backend (FtFont.cpp + freetype/*.c)
+    # required by eink/muse_eink_fonts.cpp without modifying managed_components/.
+    idf_component_get_property(freeink_dir freeink-sdk COMPONENT_DIR)
+    file(GLOB _freeink_ft_srcs "${freeink_dir}/libs/font/FreeInkFont/src/freetype/ft_*.c")
+    target_sources(${freeink_lib} PRIVATE
+        "${freeink_dir}/libs/font/FreeInkFont/src/FtFont.cpp"
+        ${_freeink_ft_srcs})
+    target_include_directories(${freeink_lib} PRIVATE
+        "${freeink_dir}/libs/font/FreeInkFont/third_party/freetype/include")
+    set_source_files_properties(${_freeink_ft_srcs} PROPERTIES
+        COMPILE_OPTIONS "-Wno-error;-Wno-unused-variable;-Wno-unused-function;-Wno-sign-compare")
     # Muse's CJK font is LVGL's format: the e-ink UI reads it with LVGL's font
     # types only (eink/lvgl_font/lvgl.h), not LVGL.
     set_source_files_properties("fonts/muse_font_cjk_16.c" PROPERTIES

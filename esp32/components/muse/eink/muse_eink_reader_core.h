@@ -139,6 +139,10 @@ inline uint32_t utf8_decode_one(const char *buf, size_t len, size_t pos, size_t 
         if (out_bytes) *out_bytes = 1;
         return b0;
     }
+    if (expected == 2 && b0 < 0xC2u) {
+        if (out_bytes) *out_bytes = 1;
+        return 0xFFFDu;
+    }
     uint32_t cp = b0 & (expected == 2 ? 0x1Fu : (expected == 3 ? 0x0Fu : 0x07u));
     for (size_t i = 1; i < expected; ++i) {
         const uint8_t bi = static_cast<uint8_t>(buf[pos + i]);
@@ -147,6 +151,11 @@ inline uint32_t utf8_decode_one(const char *buf, size_t len, size_t pos, size_t 
             return 0xFFFDu;
         }
         cp = (cp << 6) | (bi & 0x3Fu);
+    }
+    if ((expected == 3 && (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu))) ||
+        (expected == 4 && (cp < 0x10000u || cp > 0x10FFFFu))) {
+        if (out_bytes) *out_bytes = 1;
+        return 0xFFFDu;
     }
     if (out_bytes) *out_bytes = expected;
     return cp;
@@ -282,8 +291,10 @@ inline size_t find_prev_page_offset(const char *buf,
     size_t win_start = (clamped_cur > max_window_bytes) ? (clamped_cur - max_window_bytes) : 0;
     if (win_start > 0) {
         win_start = utf8_clamp_boundary(buf, buf_len, win_start);
-        // Align to next newline if available inside window to stabilize backward pagination.
-        for (size_t i = win_start; i < clamped_cur; ++i) {
+        // Align to a newline only within the first 25% of the lookback window
+        // so a late newline near current_offset cannot collapse the previous page to a few bytes.
+        const size_t snap_limit = win_start + (clamped_cur - win_start) / 4;
+        for (size_t i = win_start; i < snap_limit; ++i) {
             if (buf[i] == '\n' && i + 1 < clamped_cur) {
                 win_start = i + 1;
                 break;

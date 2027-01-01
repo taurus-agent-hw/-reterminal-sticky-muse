@@ -1,0 +1,5 @@
+3194da02860724149042ebe91d609d9cc652fb3299246bec3a28924c41d18e16  bootloader.bin  # 0x0, 20208 bytes
+7d25daed99ba5facf3fa4d8e863d4a2e7c29ffa6bf934ad2dd78c67ce6f4c779  partition-table.bin  # 0x8000, 3072 bytes
+7d2c7ac4888bfd75cd5f56e8d61f69595121183afc81556c876732fd3782c62f  ota_data_initial.bin  # 0x15000, 8192 bytes
+6ab5d4967e217525a869b23b4a6cb737bed91ca56d793d58474d168464eec1dd  phy_init_data.bin  # 0x17000, 144 bytes
+2572abfb6f0d32abcacd2c7cb52f3db4ded0bc44b618a4123c54932ff9d58591  muse-gadget.bin  # 0x20000, 6230016 bytes

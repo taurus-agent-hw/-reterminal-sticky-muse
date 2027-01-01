@@ -2,6 +2,7 @@
  * Frameless divider-line design + large legible TC typography for 4.26" 480x800 e-ink.
  */
 #include "muse_eink_calendar.h"
+#include "muse_eink_util.h"
 #include "sticky_lunar.h"
 #include "taurus/sticky_toolbox_kbd.h"
 #include "muse_eink_toolbox.h"
@@ -9,6 +10,7 @@
 #include "nvs.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -20,7 +22,7 @@ extern "C" bool sticky_sht40_get_cached(float *temp_c, float *rh_pct, bool force
 namespace muse_eink {
 namespace {
 
-static bool s_open = false;
+static std::atomic<bool> s_open{false};
 static bool s_from_toolbox = false;
 static int s_view_year = 2026;
 static int s_view_month = 12;
@@ -33,15 +35,7 @@ static int s_last_tick_mday = -1;
 
 static const char *const kWdayZh[7] = {"日", "一", "二", "三", "四", "五", "六"};
 
-static int days_in_month(int y, int m)
-{
-    static const int kDays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-    if (m == 2) {
-        bool leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
-        return leap ? 29 : 28;
-    }
-    return (m >= 1 && m <= 12) ? kDays[m - 1] : 30;
-}
+using muse_eink_util::days_in_month;
 
 /* Sakamoto weekday: 0 = Sunday .. 6 = Saturday */
 static int calc_wday(int y, int m, int d)
@@ -54,7 +48,7 @@ static int calc_wday(int y, int m, int d)
 }
 
 /* Taiwan national holidays & major traditional festivals */
-static const char *lookup_tw_holiday(int m, int d, const sticky_lunar::LunarDate &ld)
+static const char *lookup_tw_holiday(int y, int m, int d, const sticky_lunar::LunarDate &ld)
 {
     if (m == 1 && d == 1) return "元旦開國紀念日";
     if (m == 2 && d == 28) return "和平紀念日";
@@ -72,7 +66,18 @@ static const char *lookup_tw_holiday(int m, int d, const sticky_lunar::LunarDate
         if (ld.month == 7 && ld.day == 15) return "中元節";
         if (ld.month == 8 && ld.day == 15) return "中秋節";
         if (ld.month == 9 && ld.day == 9) return "重陽節";
-        if (ld.month == 12 && (ld.day == 29 || ld.day == 30)) return "除夕";
+        if (ld.month == 12 && (ld.day == 29 || ld.day == 30)) {
+            /* Exact check: 除夕 is the day immediately preceding lunar Jan 1 (handles both 29- and 30-day lunar Dec). */
+            int ny = y, nm = m, nd = d + 1;
+            if (nd > days_in_month(y, m)) {
+                nd = 1;
+                if (++nm > 12) { nm = 1; ++ny; }
+            }
+            sticky_lunar::LunarDate next_ld = sticky_lunar::gregorianToLunar(ny, nm, nd);
+            if (next_ld.valid && !next_ld.isLeap && next_ld.month == 1 && next_ld.day == 1) {
+                return "除夕";
+            }
+        }
     }
     return nullptr;
 }
@@ -103,16 +108,7 @@ static constexpr int kMaxViewYear = 2100;
 
 static void copy_utf8_safe_cal(char *dst, size_t cap, const char *src)
 {
-    if (!dst || cap == 0) return;
-    dst[0] = '\0';
-    if (!src) return;
-    size_t n = strlen(src);
-    if (n >= cap) {
-        n = cap - 1;
-        while (n > 0 && ((unsigned char)src[n] & 0xC0) == 0x80) n--;
-    }
-    if (n > 0) memcpy(dst, src, n);
-    dst[n] = '\0';
+    muse_eink_util::copy_utf8_safe(dst, cap, src);
 }
 
 static const char *short_tw_holiday(const char *hol)
@@ -212,14 +208,15 @@ static int draw_month_grid(freeink::ui::DisplayTarget *t, int year, int month, c
     Paint ink = Paint::solid(Color::Black);
     Paint wknd_tint = Paint::dither(Color::LightGray);
 
-    /* Weekday header with subtle weekend column pills */
+    /* Weekday header with subtle weekend column pills (clamped above separator) */
+    const int pill_h = std::min(st.dow_h, std::max(16, (st.grid_top - 8) - st.dow_y));
     for (int c = 0; c < 7; ++c) {
         int col_x = st.gx0 + c * st.col_w;
         if (c == 0 || c == 6) {
             t->fill(Rect{(int16_t)(col_x + 4), (int16_t)st.dow_y,
-                         (int16_t)(st.col_w - 8), (int16_t)st.dow_h}, wknd_tint, 6);
+                         (int16_t)(st.col_w - 8), (int16_t)pill_h}, wknd_tint, 6);
         }
-        draw_text_centered(col_x + st.col_w / 2, st.dow_y + (st.dow_h - 16) / 2,
+        draw_text_centered(col_x + st.col_w / 2, st.dow_y + (pill_h - 16) / 2,
                            FONT_M16, kWdayZh[c], Color::Black);
     }
     t->fill(Rect{(int16_t)st.gx0, (int16_t)(st.grid_top - 6), (int16_t)(st.col_w * 7), 1}, ink);
@@ -244,7 +241,7 @@ static int draw_month_grid(freeink::ui::DisplayTarget *t, int year, int month, c
         }
 
         sticky_lunar::LunarDate cell_ld = sticky_lunar::gregorianToLunar(year, month, d);
-        const char *cell_hol = lookup_tw_holiday(month, d, cell_ld);
+        const char *cell_hol = lookup_tw_holiday(year, month, d, cell_ld);
         const char *cell_term = (st.show_solar_term && !cell_hol) ? lookup_solar_term(month, d) : nullptr;
         const char *cell_label = cell_hol ? short_tw_holiday(cell_hol) : cell_term;
 
@@ -258,13 +255,21 @@ static int draw_month_grid(freeink::ui::DisplayTarget *t, int year, int month, c
         if (is_today) {
             int pill_h = std::min(44, st.row_h - 6);
             int pill_w = std::min(48, st.col_w - 10);
-            t->fill(Rect{(int16_t)(cell_cx - pill_w / 2), (int16_t)(cell_cy - 1),
+            /* NEW-P1-G: clear weekend dither behind today's highlight so no gray stipple bleeds around it */
+            if (col == 0 || col == 6) {
+                t->fill(Rect{(int16_t)(col_x + 2), (int16_t)(cell_cy - 3),
+                             (int16_t)(st.col_w - 4), (int16_t)(st.row_h - 4)},
+                        Paint::solid(Color::White), 8);
+            }
+            const int pill_y = cell_cy - 1;
+            t->fill(Rect{(int16_t)(cell_cx - pill_w / 2), (int16_t)pill_y,
                          (int16_t)pill_w, (int16_t)pill_h}, ink, 10);
             if (is_sel) {
-                t->stroke(Rect{(int16_t)(cell_cx - pill_w / 2 - 3), (int16_t)(cell_cy - 4),
+                t->stroke(Rect{(int16_t)(cell_cx - pill_w / 2 - 3), (int16_t)(pill_y - 3),
                                (int16_t)(pill_w + 6), (int16_t)(pill_h + 6)}, ink, 1, 12);
             }
-            draw_text_centered(cell_cx, cell_cy + (st.landscape ? 1 : 3), FONT_M28, dstr, Color::White);
+            const int ty = pill_y + (pill_h - line_height(FONT_M28)) / 2;
+            draw_text_centered(cell_cx, ty, FONT_M28, dstr, Color::White);
         } else if (cell_label) {
             t->stroke(Rect{(int16_t)(col_x + 5), (int16_t)(cell_cy - 1),
                            (int16_t)(st.col_w - 10), (int16_t)(st.row_h - 8)},
@@ -535,7 +540,7 @@ void calendar_open(void)
     s_from_toolbox = false;
     load_memos_nvs();
     sync_today();
-    s_open = true;
+    s_open.store(true, std::memory_order_release);
     s_last_tick_hour = -1;
     s_last_tick_mday = -1;
     navigation_changed();
@@ -551,7 +556,7 @@ void calendar_open_from_toolbox(void)
 void calendar_close(void)
 {
     if (toolbox_kbd::modal().isOpen()) toolbox_kbd::modal().close(true);
-    s_open = false;
+    s_open.store(false, std::memory_order_release);
     if (s_from_toolbox) {
         s_from_toolbox = false;
         toolbox_open();
@@ -560,7 +565,7 @@ void calendar_close(void)
     request_draw();
 }
 
-bool calendar_is_open(void) { return s_open; }
+bool calendar_is_open(void) { return s_open.load(std::memory_order_acquire); }
 
 void calendar_screen(Screen &screen)
 {
@@ -624,19 +629,25 @@ void calendar_screen(Screen &screen)
     const int dw = std::max(80, L.detail_w - (L.landscape ? 36 : 48));
     const int title_w = std::max(60, dw - 44);
     char dtitle[80];
-    if (lbuf[0]) {
+    if (!L.landscape && lbuf[0]) {
         snprintf(dtitle, sizeof(dtitle), "%d日 星期%s  %s", s_sel_day, kWdayZh[sel_wd], lbuf);
     } else {
         snprintf(dtitle, sizeof(dtitle), "%d日 星期%s", s_sel_day, kWdayZh[sel_wd]);
     }
     char tfit[80];
     fit_utf8_text(FONT_M20, dtitle, title_w, tfit, sizeof(tfit));
-    draw_text(dx, L.detail_y + (L.landscape ? 16 : 12), FONT_M20, tfit);
+    draw_text(dx, L.detail_y + (L.landscape ? 14 : 12), FONT_M20, tfit);
 
-    toolbox_kbd::draw_vec_edit(t, W - 34, L.detail_y + (L.landscape ? 26 : 22), Color::Black);
+    toolbox_kbd::draw_vec_edit(t, W - 34, L.detail_y + (L.landscape ? 24 : 22), Color::Black);
 
-    int cur_y = L.detail_y + (L.landscape ? 52 : 48);
-    const char *hol = lookup_tw_holiday(s_view_month, s_sel_day, sel_ld);
+    int cur_y = L.detail_y + (L.landscape ? 46 : 48);
+    if (L.landscape && lbuf[0]) {
+        char lfit[64];
+        fit_utf8_text(FONT_M16, lbuf, dw, lfit, sizeof(lfit));
+        draw_text(dx, cur_y, FONT_M16, lfit);
+        cur_y += 26;
+    }
+    const char *hol = lookup_tw_holiday(s_view_year, s_view_month, s_sel_day, sel_ld);
     const char *term = lookup_solar_term(s_view_month, s_sel_day);
     if (hol || term) {
         char badge[64] = {};
@@ -651,7 +662,12 @@ void calendar_screen(Screen &screen)
     const char *memo = find_memo(s_view_year, s_view_month, s_sel_day);
     if (memo && memo[0]) {
         draw_vec_memo_badge(t, dx, cur_y + 4, Color::Black);
-        draw_wrapped(dx + 16, cur_y, std::max(60, dw - 16), FONT_M20, memo, 5, 6, false);
+        const int mw = std::max(60, dw - 16);
+        const int m_avail = std::max(28, L.footer_y - cur_y - 6);
+        FontId mf = (wrapped_lines(mw, FONT_M20, memo) * (line_height(FONT_M20) + 6) <= m_avail)
+                        ? FONT_M20 : FONT_M16;
+        int mstep = std::max(1, line_height(mf) + 4);
+        draw_wrapped(dx + 16, cur_y, mw, mf, memo, std::max(1, m_avail / mstep), 4, false);
     }
 
     /* Bottom SHT40 Indoor Environment Strip — reuses sleep-calendar temp & hum icons */
@@ -737,9 +753,13 @@ bool calendar_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_u
         ? (x >= L.detail_x && y >= L.detail_y && y < L.footer_y)
         : (y >= L.detail_y && y < L.footer_y);
     if (hit_detail) {
-        char ttl[32];
-        snprintf(ttl, sizeof(ttl), "%02d/%02d 備忘", s_view_month, s_sel_day);
+        char ttl[48];
         const char *cur = find_memo(s_view_year, s_view_month, s_sel_day);
+        if (!cur && s_memo_count >= kMaxMemos) {
+            snprintf(ttl, sizeof(ttl), "%02d/%02d 備忘(滿20將覆蓋最舊)", s_view_month, s_sel_day);
+        } else {
+            snprintf(ttl, sizeof(ttl), "%02d/%02d 備忘(%d/%d)", s_view_month, s_sel_day, s_memo_count, kMaxMemos);
+        }
         toolbox_kbd::modal().open(ttl, cur ? cur : "", 60,
                                   sticky_keyboard::Layer::Zhuyin, nullptr, 0,
                                   on_cal_memo_confirmed, nullptr);
@@ -750,20 +770,28 @@ bool calendar_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_u
 
 bool calendar_tick(void)
 {
-    if (!s_open) return false;
+    if (!s_open.load(std::memory_order_acquire)) return false;
     struct tm ltm{};
     if (!muse_clock_local(&ltm) || (ltm.tm_year + 1900) < 2023) return false;
+    static int s_last_tick_year = -1;
+    static int s_last_tick_mon = -1;
     if (s_last_tick_hour == -1) {
         s_last_tick_hour = ltm.tm_hour;
         s_last_tick_mday = ltm.tm_mday;
+        s_last_tick_mon = ltm.tm_mon;
+        s_last_tick_year = ltm.tm_year;
         return false;
     }
-    if (ltm.tm_hour == s_last_tick_hour && ltm.tm_mday == s_last_tick_mday) {
+    const bool date_changed = (ltm.tm_mday != s_last_tick_mday) ||
+                              (ltm.tm_mon != s_last_tick_mon) ||
+                              (ltm.tm_year != s_last_tick_year);
+    if (!date_changed && ltm.tm_hour == s_last_tick_hour) {
         return false;
     }
-    const bool date_changed = (ltm.tm_mday != s_last_tick_mday);
     s_last_tick_hour = ltm.tm_hour;
     s_last_tick_mday = ltm.tm_mday;
+    s_last_tick_mon = ltm.tm_mon;
+    s_last_tick_year = ltm.tm_year;
     if (date_changed) {
         const bool viewing_today_month = (s_view_year == s_today_year && s_view_month == s_today_month);
         s_today_year = ltm.tm_year + 1900;
@@ -796,7 +824,7 @@ void calendar_draw_sleep_body(int year, int month, int day, int wday, int batt_p
         sticky_lunar::LunarDate ld = sticky_lunar::gregorianToLunar(year, month, day);
         char lbuf[48] = {};
         if (ld.valid) sticky_lunar::formatLunarZh(ld, lbuf, sizeof(lbuf));
-        const char *hol = lookup_tw_holiday(month, day, ld);
+        const char *hol = lookup_tw_holiday(year, month, day, ld);
         const char *term = lookup_solar_term(month, day);
         const char *tag = hol ? hol : term;
         char rbuf[72] = {};
@@ -806,10 +834,10 @@ void calendar_draw_sleep_body(int year, int month, int day, int wday, int batt_p
 
         const int gx0 = landscape ? 20 : 24;
         const int col_w = landscape ? std::max(32, ((W * 58) / 100 - 32) / 7) : ((W - 48) / 7);
-        const int dow_y = landscape ? 148 : 220;
-        const int grid_top = landscape ? 184 : 262;
+        const int dow_y = landscape ? 178 : 220;
+        const int grid_top = landscape ? 210 : 262;
         const int rows = weeks_in_month(year, month);
-        const int row_h = landscape ? std::max(32, (H - 16 - grid_top) / rows) : 56;
+        const int row_h = landscape ? std::max(32, (H - 12 - grid_top) / rows) : 56;
 
         if (!landscape) {
             draw_text(28, 184, FONT_M20, ym, Color::Black);
@@ -824,11 +852,11 @@ void calendar_draw_sleep_body(int year, int month, int day, int wday, int batt_p
         } else {
             const int rx = gx0 + col_w * 7 + 20;
             const int rw_max = std::max(80, W - rx - 20);
-            draw_text(rx, 146, FONT_M20, ym, Color::Black);
+            draw_text(rx, 178, FONT_M20, ym, Color::Black);
             if (rbuf[0]) {
                 char rfit[72];
                 fit_utf8_text(FONT_M16, rbuf, rw_max, rfit, sizeof(rfit));
-                draw_text(rx, 178, FONT_M16, rfit, Color::Black);
+                draw_text(rx, 204, FONT_M16, rfit, Color::Black);
             }
         }
 
@@ -838,7 +866,7 @@ void calendar_draw_sleep_body(int year, int month, int day, int wday, int batt_p
         gst.grid_top = grid_top;
         gst.col_w = col_w;
         gst.row_h = row_h;
-        gst.dow_h = 26;
+        gst.dow_h = landscape ? 24 : 26;
         gst.landscape = landscape;
         gst.today_y = year;
         gst.today_m = month;
@@ -855,9 +883,9 @@ void calendar_draw_sleep_body(int year, int month, int day, int wday, int batt_p
     const int gx0_l = 20;
     const int col_w_l = std::max(32, ((W * 58) / 100 - 32) / 7);
     const int card_x = landscape ? (gx0_l + col_w_l * 7 + 20) : 24;
-    const int card_y = landscape ? 216 : 618;
+    const int card_y = landscape ? 228 : 618;
     const int card_w = landscape ? std::max(140, W - card_x - 20) : (W - 48);
-    const int card_h = landscape ? std::max(160, H - card_y - 20) : 152;
+    const int card_h = landscape ? std::max(160, H - card_y - 12) : 152;
     t->stroke(Rect{(int16_t)card_x, (int16_t)card_y, (int16_t)card_w, (int16_t)card_h}, ink, 1, 12);
     if (landscape) {
         t->fill(Rect{(int16_t)(card_x + 16), (int16_t)(card_y + card_h / 2), (int16_t)(card_w - 32), 1}, ink);
@@ -866,9 +894,9 @@ void calendar_draw_sleep_body(int year, int month, int day, int wday, int batt_p
     }
 
     const int left_cx = landscape ? (card_x + card_w / 2) : (card_x + card_w / 4);
-    const int out_y0 = card_y + 12;
+    const int out_y0 = card_y + (landscape ? 8 : 12);
     const int right_cx = landscape ? (card_x + card_w / 2) : (card_x + (card_w * 3) / 4);
-    const int in_y0 = landscape ? (card_y + card_h / 2 + 12) : (card_y + 14);
+    const int in_y0 = landscape ? (card_y + card_h / 2 + 8) : (card_y + 14);
 
     char wbuf[72] = {};
     if (weather_get_summary(wbuf, sizeof(wbuf))) {

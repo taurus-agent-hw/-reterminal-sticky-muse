@@ -26,6 +26,8 @@ class DirtyRectTracker {
     dirty_ = false;
   }
 
+  bool isDirty() const { return dirty_; }
+
   void invalidate(int x, int y, int w, int h, int maxW = 800, int maxH = 480) {
     if (w <= 0 || h <= 0 || maxW <= 0 || maxH <= 0) return;
     const int64_t x0_64 = std::max<int64_t>(0, std::min<int64_t>(maxW, x));
@@ -85,16 +87,32 @@ class DirtyRectTracker {
  */
 class PartialRefreshScheduler {
  public:
-  explicit constexpr PartialRefreshScheduler(uint16_t deghostThreshold = 12u)
+  explicit constexpr PartialRefreshScheduler(uint16_t deghostThreshold = 24u)
       : threshold_(deghostThreshold < 4u ? 4u : deghostThreshold) {}
 
-  bool shouldUseFullRefresh(bool isColdBoot, bool isSystemSwitch, bool userForceClear) {
-    if (isColdBoot || isSystemSwitch || userForceClear || partialCount_ >= threshold_) {
+  bool shouldUseFullRefresh(bool isColdBoot, bool isSystemSwitch, bool userForceClear, bool typingActive = false) {
+    if (isColdBoot || isSystemSwitch || userForceClear || (!typingActive && partialCount_ >= threshold_)) {
       partialCount_ = 0u;
       return true;
     }
     ++partialCount_;
     return false;
+  }
+
+  bool shouldUseFullRefreshWeighted(bool forceClean, bool typingActive, uint16_t weight = 1u) {
+    if (weight == 0u) weight = 1u;
+    if (forceClean || (!typingActive && partialCount_ >= threshold_)) {
+      partialCount_ = 0u;
+      return true;
+    }
+    const uint32_t next = static_cast<uint32_t>(partialCount_) + static_cast<uint32_t>(weight);
+    partialCount_ = (next > 65535u) ? 65535u : static_cast<uint16_t>(next);
+    return false;
+  }
+
+  void addWeight(uint16_t weight) {
+    const uint32_t next = static_cast<uint32_t>(partialCount_) + static_cast<uint32_t>(weight);
+    partialCount_ = (next > 65535u) ? 65535u : static_cast<uint16_t>(next);
   }
 
   void reset() { partialCount_ = 0u; }

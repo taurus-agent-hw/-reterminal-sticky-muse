@@ -12,6 +12,7 @@ bool weather_is_open(void);
 void weather_screen(Screen &screen);
 bool weather_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us);
 bool weather_tick(void);
+void weather_flush_pending_saves(void);
 bool weather_get_summary(char *out, size_t cap);
 void weather_get_coords(double *lat, double *lon);
 

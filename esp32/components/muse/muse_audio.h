@@ -51,6 +51,9 @@ void muse_audio_mic_gain_override(int db);
 int muse_audio_mic_gain(void);
 /* The connection's override (muse_audio_mic_gain_override), dB, or -1: none. */
 int muse_audio_mic_gain_override_db(void);
+/* Exclusive mic hold for non-voice tools (e.g. Guitar Tuner): pauses voice_task
+ * idle polling and prevents resting power-down without interfering with BLE gain. */
+void muse_audio_set_mic_exclusive(bool exclusive);
 
 /* Measures the real capture/playback rates and per-mic levels; logs the result. */
 void muse_audio_selftest(void);

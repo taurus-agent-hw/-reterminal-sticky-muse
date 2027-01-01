@@ -64,7 +64,7 @@ cmake -S simulator -B simulator/build -G Ninja -DCMAKE_BUILD_TYPE=Debug > "$SIML
   # worktree. Linking cJSON alone left the real mirror and runner tests skipped.
   if ! ${TIMEOUT:+$TIMEOUT 900} env IDF_TARGET=esp32s3 idf.py \
       -B build-verify-deps -DSDKCONFIG=build-verify-deps/sdkconfig \
-      -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;devices/sdkconfig.muse;devices/sdkconfig.muse-sensecap-watcher;devices/sdkconfig.muse-wakeword" \
+      -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.sticky;devices/sdkconfig.reterminal-sticky" \
       reconfigure > "$DEPSLOG" 2>&1; then
     echo "verify_commit: pinned host-test dependency configure failed (see $DEPSLOG)" > "$LOG"
     tail -5 "$DEPSLOG" >> "$LOG"

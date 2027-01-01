@@ -323,7 +323,7 @@ static void open_app(const st_req_t *r) {
     }
     char name[MUSE_APPS_NAME_MAX] = "";
     for (int i = 0; i < muse_apps_catalog_count(); i++) {
-        if (!strcmp(muse_apps_catalog_get(i)->id, r->id)) strcpy(name, muse_apps_catalog_get(i)->name);
+        if (!strcmp(muse_apps_catalog_get(i)->id, r->id)) strlcpy(name, muse_apps_catalog_get(i)->name, sizeof(name));
     }
     muse_apps_run_installed(&r->o, r->id, name, data, len);
 }

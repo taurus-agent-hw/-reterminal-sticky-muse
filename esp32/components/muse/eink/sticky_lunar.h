@@ -44,6 +44,16 @@ static constexpr LunarYearEntry kYears[] = {
 };
 static constexpr int kYearCount = static_cast<int>(sizeof(kYears) / sizeof(kYears[0]));
 
+inline int gregDaysInMonth(int y, int m) {
+  static constexpr int kDays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  if (m < 1 || m > 12) return 0;
+  if (m == 2) {
+    const bool leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+    return leap ? 29 : 28;
+  }
+  return kDays[m - 1];
+}
+
 inline int32_t gregToJdn(int y, int m, int d) {
   const int a = (14 - m) / 12;
   const int y2 = y + 4800 - a;
@@ -55,7 +65,12 @@ inline int32_t gregToJdn(int y, int m, int d) {
 
 inline LunarDate gregorianToLunar(int gYear, int gMonth, int gDay) {
   LunarDate out{};
-  if (gYear < 2023 || gYear > 2036 || gMonth < 1 || gMonth > 12 || gDay < 1 || gDay > 31) {
+  if (gYear < 2023 || gYear > 2036 || gMonth < 1 || gMonth > 12 ||
+      gDay < 1 || gDay > detail::gregDaysInMonth(gYear, gMonth)) {
+    return out;
+  }
+  // Table covers lunar years 2023..2035; lunar 2035 ends on 2036-01-27 (UTC+8).
+  if (gYear == 2036 && (gMonth > 1 || gDay > 27)) {
     return out;
   }
   const int32_t targetJdn = detail::gregToJdn(gYear, gMonth, gDay);
@@ -126,7 +141,7 @@ inline void formatLunarZh(const LunarDate& ld, char* out, size_t outSz) {
 
 inline void formatLunarEn(const LunarDate& ld, char* out, size_t outSz) {
   if (!out || outSz == 0) return;
-  if (!ld.valid) {
+  if (!ld.valid || ld.month < 1 || ld.month > 12 || ld.day < 1 || ld.day > 30) {
     out[0] = '\0';
     return;
   }

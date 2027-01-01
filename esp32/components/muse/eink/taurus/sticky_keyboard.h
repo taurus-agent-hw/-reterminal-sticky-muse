@@ -78,8 +78,13 @@ class ZhuyinDict {
     memcpy(&charCount, data + 12, 4);
     memcpy(&payloadBytes, data + 16, 4);
     if (magic != kMagic || ver != kVersion) return false;
-    if (kHeaderBytes + static_cast<size_t>(payloadBytes) > len) return false;
-    if (static_cast<size_t>(entryCount) * kIndexEntryBytes > payloadBytes) return false;
+    if (static_cast<uint64_t>(kHeaderBytes) + static_cast<uint64_t>(payloadBytes) > static_cast<uint64_t>(len)) {
+      return false;
+    }
+    if (static_cast<uint64_t>(entryCount) * static_cast<uint64_t>(kIndexEntryBytes) >
+        static_cast<uint64_t>(payloadBytes)) {
+      return false;
+    }
     return true;
   }
 
@@ -123,8 +128,11 @@ class ZhuyinDict {
     memcpy(&magic, hdr + 0, 4);
     memcpy(&ver, hdr + 4, 2);
     memcpy(&payloadBytes, hdr + 16, 4);
+    if (magic != kMagic || ver != kVersion ||
+        static_cast<uint64_t>(kHeaderBytes) + static_cast<uint64_t>(payloadBytes) > kMaxDictBytes) {
+      return false;
+    }
     const size_t total = kHeaderBytes + static_cast<size_t>(payloadBytes);
-    if (magic != kMagic || ver != kVersion || total > kMaxDictBytes) return false;
 
     uint8_t* mem = allocPsram(total);
     if (!mem) return false;
@@ -246,6 +254,7 @@ class ZhuyinDict {
     if (!key || strlen(key) > 6u) return 0u;
     const uint8_t* idxBase = buf_ + kHeaderBytes;
     const size_t idxBytes = static_cast<size_t>(entryCount_) * kIndexEntryBytes;
+    if (payloadBytes_ < idxBytes) return 0u;
     const uint8_t* poolBase = idxBase + idxBytes;
     const size_t poolMax = payloadBytes_ - idxBytes;
 
@@ -259,24 +268,23 @@ class ZhuyinDict {
     while (lo < hi) {
       const uint32_t mid = lo + (hi - lo) / 2u;
       const uint8_t* rec = idxBase + static_cast<size_t>(mid) * kIndexEntryBytes;
-      char recKey[7]{};
-      memcpy(recKey, rec, 6);
-      const int cmp = strcmp(recKey, norm);
+      const int cmp = memcmp(rec, norm, 6);
       if (cmp == 0) {
         uint32_t off = 0u;
         uint16_t ln = 0u;
         memcpy(&off, rec + 6, 4);
         memcpy(&ln, rec + 10, 2);
-        if (static_cast<size_t>(off) + static_cast<size_t>(ln) > poolMax) return 0u;
+        if (static_cast<uint64_t>(off) + static_cast<uint64_t>(ln) > static_cast<uint64_t>(poolMax)) return 0u;
         size_t found = 0u;
         const char* p = reinterpret_cast<const char*>(poolBase + off);
         const char* end = p + ln;
         while (p < end && found < maxOut) {
+          const void* nul = memchr(p, '\0', static_cast<size_t>(end - p));
+          if (!nul) break;
           if (*p != '\0') {
             outCands[found++] = p;
           }
-          while (p < end && *p != '\0') ++p;
-          ++p;
+          p = static_cast<const char*>(nul) + 1;
         }
         return found;
       }
@@ -332,8 +340,9 @@ class ZhuyinDict {
     if (!buf_ || entryCount_ == 0u || !prefix || !prefix[0] || maxOut == 0u) return 0u;
     const uint8_t* idxBase = buf_ + kHeaderBytes;
     const size_t idxBytes = static_cast<size_t>(entryCount_) * kIndexEntryBytes;
+    if (payloadBytes_ < idxBytes) return 0u;
     const uint8_t* poolBase = idxBase + idxBytes;
-    const size_t poolMax = (kHeaderBytes + idxBytes < bufLen_) ? (bufLen_ - kHeaderBytes - idxBytes) : 0u;
+    const size_t poolMax = payloadBytes_ - idxBytes;
     char norm[7]{};
     size_t pLen = 0u;
     for (; pLen < 6 && prefix[pLen] != '\0'; ++pLen) {
@@ -346,40 +355,37 @@ class ZhuyinDict {
     while (lo < hi) {
       const uint32_t mid = lo + (hi - lo) / 2u;
       const uint8_t* rec = idxBase + static_cast<size_t>(mid) * kIndexEntryBytes;
-      char recKey[7]{};
-      memcpy(recKey, rec, 6);
-      if (strcmp(recKey, norm) < 0) lo = mid + 1u;
+      if (memcmp(rec, norm, 6) < 0) lo = mid + 1u;
       else hi = mid;
     }
 
     size_t found = 0u;
     for (uint32_t i = lo; i < entryCount_ && found < maxOut && (i - lo) < 48u; ++i) {
       const uint8_t* rec = idxBase + static_cast<size_t>(i) * kIndexEntryBytes;
-      char recKey[7]{};
-      memcpy(recKey, rec, 6);
-      if (strncmp(recKey, norm, pLen) != 0) break;
+      if (memcmp(rec, norm, pLen) != 0) break;
       uint32_t off = 0u;
       uint16_t ln = 0u;
       memcpy(&off, rec + 6, 4);
       memcpy(&ln, rec + 10, 2);
-      if (static_cast<size_t>(off) + static_cast<size_t>(ln) > poolMax) continue;
+      if (static_cast<uint64_t>(off) + static_cast<uint64_t>(ln) > static_cast<uint64_t>(poolMax)) continue;
       const char* p = reinterpret_cast<const char*>(poolBase + off);
       const char* end = p + ln;
       // Take top 2 candidates per matching prefix entry to keep variety across tones/phrases
       size_t perKey = 0u;
       while (p < end && found < maxOut && perKey < 2u) {
+        const void* nul = memchr(p, '\0', static_cast<size_t>(end - p));
+        if (!nul) break;
         if (*p != '\0') {
           bool dup = false;
           for (size_t d = 0u; d < found; ++d) {
-            if (strcmp(outCands[d], p) == 0) { dup = true; break; }
+            if (outCands[d][0] == p[0] && strcmp(outCands[d], p) == 0) { dup = true; break; }
           }
           if (!dup) {
             outCands[found++] = p;
             ++perKey;
           }
         }
-        while (p < end && *p != '\0') ++p;
-        ++p;
+        p = static_cast<const char*>(nul) + 1;
       }
     }
     return found;
@@ -461,12 +467,12 @@ static constexpr const char* kSharedRowsEn[3] = {"qwertyuiop", "asdfghjkl", "zxc
 static constexpr const char* kSharedRowsSym1[3] = {"1234567890", "-/:;()$&@\"", ".,?!\'_+#*="};
 static constexpr const char* kSharedRowsSym2[3] = {
     "[]{}#%^*+=",
-    "_\\|~<>€£¥•",
+    "_\\|~<>°£¥•",
     ".,?!'\"()/",
 };
 static constexpr const char* kSharedSym2[30] = {
     "[", "]", "{", "}", "#", "%", "^", "*", "+", "=",
-    "_", "\\", "|", "~", "<", ">", "€", "£", "¥", "•",
+    "_", "\\", "|", "~", "<", ">", "°", "£", "¥", "•",
     ".", ",", "?", "!", "'", "`", "~", ":", ";", "/",
 };
 static constexpr const char* kSharedNumpad[12] = {"1", "2", "3", "4", "5", "6", "7", "8", "9", ".", "0", "-"};
@@ -651,11 +657,23 @@ class AdaptiveKeyboard {
 
   using BeepFn = void (*)(uint16_t ms);
 
+  using GlyphFilterFn = bool (*)(uint32_t cp);
+
   void setDict(const ZhuyinDict* dict) { dict_ = dict; }
   void setViterbiIme(const taurus_viterbi::TaurusViterbiIme* ime) { viterbiIme_ = ime; }
+  void setGlyphFilter(GlyphFilterFn fn) { glyphFilter_ = fn; }
   void setFuzzyToneEnabled(bool en) { fuzzyToneEnabled_ = en; }
   bool fuzzyToneEnabled() const { return fuzzyToneEnabled_; }
-  void setCandidateCount(int n) { maxCandBarSlots_ = (n >= 3 && n <= 9) ? n : 0; }
+  void setCandidateCount(int n) {
+    maxCandBarSlots_ = (n >= 3 && n <= 9) ? n : 0;
+    clampCandidatePages();
+  }
+  size_t effectiveCandSlots() const {
+    if (maxCandBarSlots_ >= 3 && maxCandBarSlots_ <= 9) {
+      return static_cast<size_t>(maxCandBarSlots_);
+    }
+    return static_cast<size_t>(layout_.candidateSlots > 0 ? layout_.candidateSlots : 1);
+  }
   void setReplyHintUcs2(uint16_t ucs2) { replyHintUcs2_ = ucs2; }
   void setPhraseStores(const taurus_phrase::SdPhraseStore* sd, taurus_phrase::ContextLearner* ctx) {
     sdStore_ = sd;
@@ -679,39 +697,82 @@ class AdaptiveKeyboard {
     preeditLen_ = 0u;
     candCount_ = 0u;
     candPage_ = 0u;
-    compoundCount_ = 0u;
     candExpanded_ = false;
     candExpandPage_ = 0u;
+    compoundCount_ = 0u;
     activeGroupIdx_ = -1;
     setOrientation(screenW, screenH);
+    dirty_.invalidate(0, 0, screenW, screenH, screenW, screenH);
     fullKeyboardRedrawNeeded_ = true;
   }
 
   void setInputType(InputType t) {
+    const bool wasMasked = (inputType_ == InputType::Password && !passwordVisible_);
+    const bool newVis = (t != InputType::Password);
+    const bool nowMasked = (t == InputType::Password && !newVis);
+    const bool visChanged = (wasMasked != nowMasked);
+    const bool needSymReset = (t == InputType::Numeric && symPage_ != 0u);
     inputType_ = t;
-    passwordVisible_ = (t != InputType::Password);
+    passwordVisible_ = newVis;
     if (t == InputType::Numeric) {
-      setLayer(Layer::Symbols);
       symPage_ = 0u;
+      if (layer_ != Layer::Symbols) {
+        setLayer(Layer::Symbols);
+      } else if (needSymReset) {
+        dirty_.invalidate(layout_.keyboardArea.x, layout_.keyboardArea.y, layout_.keyboardArea.w,
+                          layout_.keyboardArea.h, layout_.screenW, layout_.screenH);
+        fullKeyboardRedrawNeeded_ = true;
+      }
     } else if (t == InputType::Password || t == InputType::Url) {
       setLayer(Layer::English);
+    }
+    if (visChanged && textLen_ > 0u) {
+      invalidateTypingStripOnly();
     }
   }
 
   InputType inputType() const { return inputType_; }
   void setMaxLength(size_t maxLen) {
     maxLength_ = (maxLen > 0u && maxLen < kMaxTextBytes) ? maxLen : (kMaxTextBytes - 1u);
+    if (textLen_ > maxLength_) {
+      size_t cut = maxLength_;
+      while (cut > 0u && (static_cast<uint8_t>(text_[cut]) & 0xC0u) == 0x80u) {
+        --cut;
+      }
+      textLen_ = cut;
+      text_[textLen_] = '\0';
+      const bool wasExpanded = candExpanded_;
+      candPage_ = 0u;
+      candExpanded_ = false;
+      candExpandPage_ = 0u;
+      if (layer_ == Layer::English) {
+        refreshEnglishCandidates();
+      } else {
+        candCount_ = 0u;
+        compoundCount_ = 0u;
+      }
+      invalidateTypingStripOnly();
+      if (wasExpanded) {
+        dirty_.invalidate(layout_.keyboardArea.x, layout_.keyboardArea.y, layout_.keyboardArea.w,
+                          layout_.keyboardArea.h, layout_.screenW, layout_.screenH);
+        fullKeyboardRedrawNeeded_ = true;
+      }
+    }
   }
   size_t maxLength() const { return maxLength_; }
   bool isPasswordVisible() const { return passwordVisible_; }
   void togglePasswordVisible() {
+    if (inputType_ != InputType::Password) return;
     passwordVisible_ = !passwordVisible_;
-    invalidateTypingStripOnly();
+    if (textLen_ > 0u) {
+      invalidateTypingStripOnly();
+    }
     triggerBeep();
   }
   uint8_t symPage() const { return symPage_; }
   bool isSymPage2() const { return symPage_ == 1u; }
   void toggleSymPage() {
+    if (layer_ != Layer::Symbols) return;
     symPage_ = static_cast<uint8_t>((symPage_ + 1u) % 3u);
     dirty_.invalidate(layout_.keyboardArea.x, layout_.keyboardArea.y, layout_.keyboardArea.w, layout_.keyboardArea.h,
                       layout_.screenW, layout_.screenH);
@@ -720,23 +781,58 @@ class AdaptiveKeyboard {
   }
   void appendSymbolUtf8(const char* s) {
     if (!s || !s[0]) return;
-    triggerBeep();
+    const size_t before = textLen_;
     appendUtf8(s);
+    if (textLen_ == before) return;
+    const bool wasExpanded = candExpanded_;
+    candCount_ = 0u;
+    candPage_ = 0u;
+    candExpanded_ = false;
+    candExpandPage_ = 0u;
+    compoundCount_ = 0u;
+    triggerBeep();
     invalidateTypingStripOnly();
+    if (wasExpanded) {
+      dirty_.invalidate(layout_.keyboardArea.x, layout_.keyboardArea.y, layout_.keyboardArea.w,
+                        layout_.keyboardArea.h, layout_.screenW, layout_.screenH);
+      fullKeyboardRedrawNeeded_ = true;
+    }
   }
   void setText(const char* initial) {
+    const bool wasExpanded = candExpanded_;
+    const bool hadState = (textLen_ > 0u || preeditLen_ > 0u || candCount_ > 0u || compoundCount_ > 0u || wasExpanded);
     text_[0] = '\0';
     textLen_ = 0u;
     preedit_[0] = '\0';
     preeditLen_ = 0u;
     candCount_ = 0u;
     candPage_ = 0u;
-    compoundCount_ = 0u;
     candExpanded_ = false;
     candExpandPage_ = 0u;
-    activeGroupIdx_ = -1;
-    if (initial && initial[0]) appendUtf8(initial);
+    compoundCount_ = 0u;
+    if (initial && initial[0]) {
+      const size_t cap = std::min(maxLength_, kMaxTextBytes - 1u);
+      size_t n = strlen(initial);
+      if (n > cap) {
+        n = cap;
+        while (n > 0u && (static_cast<uint8_t>(initial[n]) & 0xC0u) == 0x80u) {
+          --n;
+        }
+      }
+      if (n > 0u) {
+        memcpy(text_, initial, n);
+        textLen_ = n;
+        text_[textLen_] = '\0';
+      }
+    }
+    if (layer_ == Layer::English) refreshEnglishCandidates();
+    if (!hadState && textLen_ == 0u && candCount_ == 0u) return;
     invalidateTypingStripOnly();
+    if (wasExpanded) {
+      dirty_.invalidate(layout_.keyboardArea.x, layout_.keyboardArea.y, layout_.keyboardArea.w, layout_.keyboardArea.h,
+                        layout_.screenW, layout_.screenH);
+      fullKeyboardRedrawNeeded_ = true;
+    }
   }
   size_t formatPreeditSymbols(char* out, size_t outSz) const {
     if (!out || outSz == 0u) return 0u;
@@ -754,37 +850,33 @@ class AdaptiveKeyboard {
     return pos;
   }
 
-  static size_t utf8SafeTailOffset(const char* s, size_t len, size_t maxBytes) {
-    if (!s || len <= maxBytes) return 0u;
-    size_t off = len - maxBytes;
-    while (off < len && (static_cast<uint8_t>(s[off]) & 0xC0u) == 0x80u) {
-      ++off;
-    }
-    return off;
-  }
-
-  static size_t utf8SafePrefixLen(const char* s, size_t len, size_t maxBytes) {
-    if (!s || maxBytes == 0u) return 0u;
-    if (len <= maxBytes) return len;
-    size_t n = maxBytes;
-    while (n > 0u && (static_cast<uint8_t>(s[n]) & 0xC0u) == 0x80u) {
-      --n;
-    }
-    return n;
-  }
-
   size_t formatEditLine(char* out, size_t outSz) const {
     if (!out || outSz == 0u) return 0u;
     char txtBuf[256] = "";
-    const size_t tLen = formatDisplayText(txtBuf, sizeof(txtBuf));
+    size_t txtLen = formatDisplayText(txtBuf, sizeof(txtBuf));
+    auto clampUtf8 = [](char* buf, size_t len, size_t maxBytes) -> size_t {
+      if (len > maxBytes) {
+        len = maxBytes;
+        while (len > 0u && (static_cast<uint8_t>(buf[len]) & 0xC0u) == 0x80u) {
+          --len;
+        }
+        buf[len] = '\0';
+      }
+      return len;
+    };
+    int n = 0;
     if (preeditLen_ > 0u) {
+      clampUtf8(txtBuf, txtLen, 180u);
       char symBuf[64] = "";
-      formatPreeditSymbols(symBuf, sizeof(symBuf));
-      const size_t off = utf8SafeTailOffset(txtBuf, tLen, 180u);
-      return static_cast<size_t>(snprintf(out, outSz, "%s [%.60s]_", txtBuf + off, symBuf));
+      size_t symLen = formatPreeditSymbols(symBuf, sizeof(symBuf));
+      clampUtf8(symBuf, symLen, 60u);
+      n = snprintf(out, outSz, "%s [%s]_", txtBuf, symBuf);
+    } else {
+      clampUtf8(txtBuf, txtLen, 240u);
+      n = snprintf(out, outSz, "%s_", txtBuf);
     }
-    const size_t off = utf8SafeTailOffset(txtBuf, tLen, 240u);
-    return static_cast<size_t>(snprintf(out, outSz, "%s_", txtBuf + off));
+    if (n <= 0) { out[0] = '\0'; return 0u; }
+    return std::min(static_cast<size_t>(n), outSz - 1u);
   }
 
   size_t formatDisplayText(char* out, size_t outSz) const {
@@ -797,19 +889,23 @@ class AdaptiveKeyboard {
       out[n] = '\0';
       return n;
     }
-    const size_t n = utf8SafePrefixLen(text_, textLen_, outSz - 1u);
+    size_t n = std::min(textLen_, outSz - 1u);
+    if (n < textLen_) {
+      while (n > 0u && (static_cast<uint8_t>(text_[n]) & 0xC0u) == 0x80u) {
+        --n;
+      }
+    }
     memcpy(out, text_, n);
     out[n] = '\0';
     return n;
   }
 
   void setOrientation(int16_t screenW, int16_t screenH) {
-    const bool changed = (screenW != layout_.screenW) || (screenH != layout_.screenH);
+    if (screenW == layout_.screenW && screenH == layout_.screenH) return;
     layout_ = computeLayout(screenW, screenH, layer_, pStyle_, hwFullscreen_);
-    if (changed) {
-      dirty_.invalidate(0, 0, screenW, screenH, screenW, screenH);
-      fullKeyboardRedrawNeeded_ = true;
-    }
+    clampCandidatePages();
+    dirty_.invalidate(0, 0, screenW, screenH, screenW, screenH);
+    fullKeyboardRedrawNeeded_ = true;
   }
 
   void setLayer(Layer next) {
@@ -817,7 +913,7 @@ class AdaptiveKeyboard {
     if (layer_ == next) return;
     if (next != Layer::Symbols) lastTextLayer_ = next;
     layer_ = next;
-    if (preeditLen_ > 0u || candCount_ > 0u) {
+    if (preeditLen_ > 0u || candCount_ > 0u || compoundCount_ > 0u) {
       preedit_[0] = '\0';
       preeditLen_ = 0u;
       candCount_ = 0u;
@@ -827,6 +923,8 @@ class AdaptiveKeyboard {
     candExpanded_ = false;
     candExpandPage_ = 0u;
     activeGroupIdx_ = -1;
+    if (layer_ == Layer::Symbols) symPage_ = 0u;
+    if (layer_ == Layer::English) refreshEnglishCandidates();
     layout_ = computeLayout(layout_.screenW, layout_.screenH, layer_, pStyle_, hwFullscreen_);
     dirty_.invalidate(layout_.keyboardArea.x, layout_.keyboardArea.y, layout_.keyboardArea.w, layout_.keyboardArea.h,
                       layout_.screenW, layout_.screenH);
@@ -840,7 +938,10 @@ class AdaptiveKeyboard {
 
   void setAllowHandwriting(bool allow) {
     allowHandwriting_ = allow;
-    if (!allowHandwriting_ && layer_ == Layer::Handwriting) setLayer(Layer::Zhuyin);
+    if (!allowHandwriting_) {
+      hwFullscreen_ = false;
+      if (layer_ == Layer::Handwriting) setLayer(Layer::Zhuyin);
+    }
   }
   bool allowHandwriting() const { return allowHandwriting_; }
   bool isHwFullscreen() const { return hwFullscreen_; }
@@ -848,7 +949,9 @@ class AdaptiveKeyboard {
     if (on && (!allowHandwriting_ || layer_ != Layer::Handwriting)) return;
     if (hwFullscreen_ == on) return;
     hwFullscreen_ = on;
+    if (layer_ != Layer::Handwriting) return;
     layout_ = computeLayout(layout_.screenW, layout_.screenH, layer_, pStyle_, hwFullscreen_);
+    clampCandidatePages();
     dirty_.invalidate(0, 0, layout_.screenW, layout_.screenH, layout_.screenW, layout_.screenH);
     fullKeyboardRedrawNeeded_ = true;
     triggerBeep();
@@ -871,9 +974,10 @@ class AdaptiveKeyboard {
   }
 
   void togglePortraitZhuyinStyle() {
+    if (layer_ != Layer::Zhuyin) return;
+    if (pStyle_ == PortraitZhuyinStyle::Full11Col && activeGroupIdx_ == -1) return;
     pStyle_ = PortraitZhuyinStyle::Full11Col;
     activeGroupIdx_ = -1;
-    if (layer_ != Layer::Zhuyin) return;
     layout_ = computeLayout(layout_.screenW, layout_.screenH, layer_, pStyle_, hwFullscreen_);
     dirty_.invalidate(layout_.keyboardArea.x, layout_.keyboardArea.y, layout_.keyboardArea.w, layout_.keyboardArea.h,
                       layout_.screenW, layout_.screenH);
@@ -883,9 +987,12 @@ class AdaptiveKeyboard {
 
   // Typing a key NEVER invalidates the static keyboard area; only invalidates active input line + candidate bar!
   bool pressKey(char code) {
-    triggerBeep();
     if (layer_ == Layer::Zhuyin) {
       auto isTone = [](char c) { return c == '3' || c == '4' || c == '6' || c == '7'; };
+      // Ignore orphan leading tone marks or consecutive duplicate tones that stall preedit
+      if (isTone(code) && (preeditLen_ == 0u || isTone(preedit_[preeditLen_ - 1u]))) {
+        return false;
+      }
       // Auto-commit completed syllable when user starts typing next Zhuyin consonant after a tone mark
       if ((!viterbiIme_ || !viterbiIme_->isLoaded() || preeditLen_ >= 38u) &&
           preeditLen_ > 0u && isTone(preedit_[preeditLen_ - 1u]) && !isTone(code) &&
@@ -899,10 +1006,18 @@ class AdaptiveKeyboard {
         candPage_ = 0u;
       }
       if (preeditLen_ < kMaxPreeditKeys) {
+        triggerBeep();
         preedit_[preeditLen_++] = code;
         preedit_[preeditLen_] = '\0';
         refreshCandidates();
         invalidateTypingStripOnly();
+        if (candExpanded_) {
+          candExpandPage_ = 0u;
+          if (candCount_ == 0u) candExpanded_ = false;
+          dirty_.invalidate(layout_.keyboardArea.x, layout_.keyboardArea.y, layout_.keyboardArea.w, layout_.keyboardArea.h,
+                            layout_.screenW, layout_.screenH);
+          fullKeyboardRedrawNeeded_ = true;
+        }
         return true;
       }
       return false;
@@ -911,9 +1026,19 @@ class AdaptiveKeyboard {
     if (layer_ == Layer::English && shift_ && out >= 'a' && out <= 'z') {
       out = static_cast<char>(out - 32);
     }
+    const size_t before = textLen_;
     appendChar(out);
+    if (textLen_ == before) return false;
+    triggerBeep();
     refreshEnglishCandidates();
     invalidateTypingStripOnly();
+    if (candExpanded_) {
+      candExpandPage_ = 0u;
+      if (candCount_ == 0u) candExpanded_ = false;
+      dirty_.invalidate(layout_.keyboardArea.x, layout_.keyboardArea.y, layout_.keyboardArea.w, layout_.keyboardArea.h,
+                        layout_.screenW, layout_.screenH);
+      fullKeyboardRedrawNeeded_ = true;
+    }
     return true;
   }
 
@@ -929,7 +1054,6 @@ class AdaptiveKeyboard {
 
   bool selectCandidate(size_t idx) {
     if (idx >= candCount_ || !candidates_[idx]) return false;
-    triggerBeep();
     const char* picked = candidates_[idx];
     if (layer_ == Layer::English && preeditLen_ == 0u) {
       // Replace trailing ASCII prefix with learned English/ticker token
@@ -939,20 +1063,30 @@ class AdaptiveKeyboard {
         if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) ++pLen;
         else break;
       }
+      const size_t cap = std::min(maxLength_, kMaxTextBytes - 1u);
+      if (textLen_ - pLen + strlen(picked) > cap) return false;
+      triggerBeep();
       textLen_ -= pLen;
       text_[textLen_] = '\0';
       if (ctxLearner_) ctxLearner_->boostWord(picked, 3u);
       appendUtf8(picked);
       candCount_ = 0u;
       candPage_ = 0u;
+      const bool wasExpanded = candExpanded_;
       candExpanded_ = false;
       candExpandPage_ = 0u;
       invalidateTypingStripOnly();
+      if (wasExpanded) {
+        dirty_.invalidate(layout_.keyboardArea.x, layout_.keyboardArea.y, layout_.keyboardArea.w, layout_.keyboardArea.h,
+                          layout_.screenW, layout_.screenH);
+        fullKeyboardRedrawNeeded_ = true;
+      }
       return true;
     }
+    if (preedit_[0] != '\0') recordMru(preedit_, picked);
     if (ctxLearner_ && picked && strlen(picked) >= 4u) ctxLearner_->boostWord(picked, 3u);
 
-    // If Viterbi sentence is active and user picked a shorter prefix, record only consumed prefix MRU & keep remaining tail syllables
+    // If user picked a shorter prefix word (even at slot 0, e.g. MRU-promoted), keep remaining tail syllables
     if (viterbiIme_ && viterbiIme_->isLoaded() && preeditLen_ > 0u) {
       uint16_t syls[12]{};
       const int nSyls = viterbiIme_->splitDaqianToSyllables(preedit_, syls, 12);
@@ -960,37 +1094,48 @@ class AdaptiveKeyboard {
       for (const char* q = picked; *q; ) {
         uint8_t b = static_cast<uint8_t>(*q);
         size_t cl = ((b & 0xE0u) == 0xC0u) ? 2u : (((b & 0xF0u) == 0xE0u) ? 3u : (((b & 0xF8u) == 0xF0u) ? 4u : 1u));
-        q += cl;
+        size_t step = 0u;
+        while (step < cl && q[step] != '\0') ++step;
+        if (step == 0u) break;
+        q += step;
         ++pickedChars;
       }
-      if (nSyls >= 2 && pickedChars >= 1 && pickedChars < nSyls) {
+      // Use <= nSyls so a dangling trailing initial (e.g. 'hk4g41' -> '測試' + '1') is retained
+      if (nSyls >= 2 && pickedChars >= 1 && pickedChars <= nSyls) {
         size_t tailOff = taurus_viterbi::TaurusViterbiIme::tailDaqianOffset(preedit_, pickedChars);
         if (tailOff > 0u && tailOff < preeditLen_) {
-          char prefixKey[kMaxPreeditKeys + 1u]{};
-          const size_t pLen = (tailOff <= kMaxPreeditKeys) ? tailOff : kMaxPreeditKeys;
-          memcpy(prefixKey, preedit_, pLen);
-          prefixKey[pLen] = '\0';
-          if (prefixKey[0] != '\0') recordMru(prefixKey, picked);
+          const size_t beforeLen = textLen_;
           appendUtf8(picked);
+          if (textLen_ == beforeLen && picked[0] != '\0') return false;
+          triggerBeep();
           size_t rem = preeditLen_ - tailOff;
           memmove(preedit_, preedit_ + tailOff, rem);
           preedit_[rem] = '\0';
           preeditLen_ = rem;
+          const bool wasExpanded = candExpanded_;
           candExpanded_ = false;
           candExpandPage_ = 0u;
           refreshCandidates();
           invalidateTypingStripOnly();
+          if (wasExpanded) {
+            dirty_.invalidate(layout_.keyboardArea.x, layout_.keyboardArea.y, layout_.keyboardArea.w, layout_.keyboardArea.h,
+                              layout_.screenW, layout_.screenH);
+            fullKeyboardRedrawNeeded_ = true;
+          }
           return true;
         }
       }
     }
-    if (preedit_[0] != '\0') recordMru(preedit_, picked);
 
+    const size_t beforeLen = textLen_;
     appendUtf8(picked);
+    if (textLen_ == beforeLen && picked[0] != '\0') return false;
+    triggerBeep();
     preedit_[0] = '\0';
     preeditLen_ = 0u;
     candCount_ = 0u;
     candPage_ = 0u;
+    const bool wasExpanded = candExpanded_;
     candExpanded_ = false;
     candExpandPage_ = 0u;
     if (dict_ && picked && picked[0] != '\0') {
@@ -1005,16 +1150,24 @@ class AdaptiveKeyboard {
         char predKey[7]{};
         predKey[0] = '>';
         memcpy(predKey + 1, picked + start, clen);
-        candCount_ = dict_->lookup(predKey, candidates_, kMaxCandidates);
+        const char* predTmp[kMaxCandidates]{};
+        const size_t pn = dict_->lookup(predKey, predTmp, kMaxCandidates);
+        for (size_t i = 0u; i < pn; ++i) appendUniqueCand(predTmp[i], kMaxCandidates);
       }
     }
     invalidateTypingStripOnly();
+    if (wasExpanded) {
+      dirty_.invalidate(layout_.keyboardArea.x, layout_.keyboardArea.y, layout_.keyboardArea.w, layout_.keyboardArea.h,
+                        layout_.screenW, layout_.screenH);
+      fullKeyboardRedrawNeeded_ = true;
+    }
     return true;
   }
 
   void clearPreedit() {
     if (preeditLen_ == 0u) return;
     triggerBeep();
+    const bool wasExpanded = candExpanded_;
     preedit_[0] = '\0';
     preeditLen_ = 0u;
     candCount_ = 0u;
@@ -1023,14 +1176,27 @@ class AdaptiveKeyboard {
     candExpandPage_ = 0u;
     compoundCount_ = 0u;
     invalidateTypingStripOnly();
+    if (wasExpanded) {
+      dirty_.invalidate(layout_.keyboardArea.x, layout_.keyboardArea.y, layout_.keyboardArea.w, layout_.keyboardArea.h,
+                        layout_.screenW, layout_.screenH);
+      fullKeyboardRedrawNeeded_ = true;
+    }
   }
 
   void pressBackspace() {
+    if (preeditLen_ == 0u && textLen_ == 0u) return;
     triggerBeep();
     if (preeditLen_ > 0u) {
       preedit_[--preeditLen_] = '\0';
       refreshCandidates();
       invalidateTypingStripOnly();
+      if (candExpanded_) {
+        candExpandPage_ = 0u;
+        if (candCount_ == 0u) candExpanded_ = false;
+        dirty_.invalidate(layout_.keyboardArea.x, layout_.keyboardArea.y, layout_.keyboardArea.w, layout_.keyboardArea.h,
+                          layout_.screenW, layout_.screenH);
+        fullKeyboardRedrawNeeded_ = true;
+      }
       return;
     }
     if (textLen_ > 0u) {
@@ -1040,42 +1206,59 @@ class AdaptiveKeyboard {
       }
       if (textLen_ > 0u) --textLen_;
       text_[textLen_] = '\0';
-      if (layer_ == Layer::English) refreshEnglishCandidates();
+      if (layer_ == Layer::English) {
+        refreshEnglishCandidates();
+      } else {
+        candCount_ = 0u;
+        candPage_ = 0u;
+        compoundCount_ = 0u;
+      }
       invalidateTypingStripOnly();
+      if (candExpanded_) {
+        candExpandPage_ = 0u;
+        if (candCount_ == 0u) candExpanded_ = false;
+        dirty_.invalidate(layout_.keyboardArea.x, layout_.keyboardArea.y, layout_.keyboardArea.w, layout_.keyboardArea.h,
+                          layout_.screenW, layout_.screenH);
+        fullKeyboardRedrawNeeded_ = true;
+      }
     }
   }
 
   void pressSpace() {
-    if (layer_ == Layer::Zhuyin) {
-      if (preeditLen_ > 0u && viterbiIme_ && viterbiIme_->isLoaded()) {
-        const char lastC = preedit_[preeditLen_ - 1u];
-        const bool alreadyTone = (taurus_viterbi::daqianTone(lastC) != 0u);
-        if (!alreadyTone && preeditLen_ + 1u < kMaxPreeditKeys) {
-          triggerBeep();
-          preedit_[preeditLen_++] = ' ';
-          preedit_[preeditLen_] = '\0';
-          refreshCandidates();
-          invalidateTypingStripOnly();
-          return;
-        }
-      }
-      if (preeditLen_ > 0u && candCount_ > 0u) {
-        selectCandidate(0u);
-        return;
-      }
-      if (preeditLen_ == 0u && candCount_ > 0u) {
-        candCount_ = 0u;
-        candPage_ = 0u;
-        candExpanded_ = false;
-        candExpandPage_ = 0u;
-      }
+    if (layer_ == Layer::Zhuyin && candCount_ > 0u) {
+      selectCandidate(0u);
+      return;
+    }
+    const size_t before = textLen_;
+    appendChar(' ');
+    if (textLen_ == before) return;
+    const bool wasExpanded = candExpanded_;
+    if (candCount_ > 0u || candExpanded_ || compoundCount_ > 0u) {
+      candCount_ = 0u;
+      candPage_ = 0u;
+      candExpanded_ = false;
+      candExpandPage_ = 0u;
+      compoundCount_ = 0u;
     }
     triggerBeep();
-    appendChar(' ');
     invalidateTypingStripOnly();
+    if (wasExpanded) {
+      dirty_.invalidate(layout_.keyboardArea.x, layout_.keyboardArea.y, layout_.keyboardArea.w, layout_.keyboardArea.h,
+                        layout_.screenW, layout_.screenH);
+      fullKeyboardRedrawNeeded_ = true;
+    }
   }
 
-  void setShift(bool on) { if (on && layer_ != Layer::English) return; shift_ = on; }
+  void setShift(bool on) {
+    if (on && layer_ != Layer::English) return;
+    if (shift_ == on) return;
+    shift_ = on;
+    if (layer_ == Layer::English) {
+      dirty_.invalidate(layout_.keyboardArea.x, layout_.keyboardArea.y, layout_.keyboardArea.w, layout_.keyboardArea.h,
+                        layout_.screenW, layout_.screenH);
+      fullKeyboardRedrawNeeded_ = true;
+    }
+  }
   bool isShift() const { return shift_; }
   Layer layer() const { return layer_; }
   PortraitZhuyinStyle portraitStyle() const { return pStyle_; }
@@ -1094,7 +1277,8 @@ class AdaptiveKeyboard {
   size_t candExpandPage() const { return candExpandPage_; }
   void prevCandExpandPage() {
     const size_t pages = candExpandPageCount();
-    if (pages <= 1u) return;
+    if (pages <= 1u) { candExpandPage_ = 0u; return; }
+    if (candExpandPage_ >= pages) candExpandPage_ = pages - 1u;
     candExpandPage_ = (candExpandPage_ == 0u) ? (pages - 1u) : (candExpandPage_ - 1u);
     dirty_.invalidate(layout_.keyboardArea.x, layout_.keyboardArea.y, layout_.keyboardArea.w, layout_.keyboardArea.h,
                       layout_.screenW, layout_.screenH);
@@ -1103,7 +1287,8 @@ class AdaptiveKeyboard {
   }
   void nextCandExpandPage() {
     const size_t pages = candExpandPageCount();
-    if (pages <= 1u) return;
+    if (pages <= 1u) { candExpandPage_ = 0u; return; }
+    if (candExpandPage_ >= pages) candExpandPage_ = 0u;
     candExpandPage_ = (candExpandPage_ + 1u) % pages;
     dirty_.invalidate(layout_.keyboardArea.x, layout_.keyboardArea.y, layout_.keyboardArea.w, layout_.keyboardArea.h,
                       layout_.screenW, layout_.screenH);
@@ -1125,18 +1310,11 @@ class AdaptiveKeyboard {
   }
   void toggleCandExpanded() { setCandExpanded(!candExpanded_); }
 
-  size_t effectiveCandidateSlots() const {
-    const size_t base = static_cast<size_t>(layout_.candidateSlots > 0 ? layout_.candidateSlots : 1);
-    if (maxCandBarSlots_ > 0 && static_cast<size_t>(maxCandBarSlots_) < base) {
-      return static_cast<size_t>(maxCandBarSlots_);
-    }
-    return base;
-  }
   bool hasMoreCandidates() const {
-    return candCount_ > effectiveCandidateSlots();
+    return candCount_ > effectiveCandSlots();
   }
   size_t candidatePageCapacity() const {
-    const size_t slots = effectiveCandidateSlots();
+    const size_t slots = effectiveCandSlots();
     if (candCount_ <= slots) return slots;
     return (slots > 1u) ? (slots - 1u) : 1u;
   }
@@ -1167,14 +1345,16 @@ class AdaptiveKeyboard {
   size_t candidatePage() const { return candPage_; }
   void prevCandidatePage() {
     const size_t pages = candidatePageCount();
-    if (pages <= 1u) return;
+    if (pages <= 1u) { candPage_ = 0u; return; }
+    if (candPage_ >= pages) candPage_ = pages - 1u;
     candPage_ = (candPage_ == 0u) ? (pages - 1u) : (candPage_ - 1u);
     triggerBeep();
     invalidateTypingStripOnly();
   }
   void nextCandidatePage() {
     const size_t pages = candidatePageCount();
-    if (pages <= 1u) return;
+    if (pages <= 1u) { candPage_ = 0u; return; }
+    if (candPage_ >= pages) candPage_ = 0u;
     candPage_ = (candPage_ + 1u) % pages;
     triggerBeep();
     invalidateTypingStripOnly();
@@ -1233,12 +1413,66 @@ class AdaptiveKeyboard {
     return fallback.prefixLookup(prefix, out, maxOut);
   }
 
-  void appendUniqueCand(const char* w, size_t maxC) {
-    if (!w || !w[0] || candCount_ >= maxC) return;
-    for (size_t i = 0u; i < candCount_; ++i) {
-      if (candidates_[i] && strcmp(candidates_[i], w) == 0) return;
+  void clampCandidatePages() {
+    const size_t cPages = candidatePageCount();
+    if (cPages == 0u) candPage_ = 0u;
+    else if (candPage_ >= cPages) candPage_ = cPages - 1u;
+    const size_t ePages = candExpandPageCount();
+    if (ePages == 0u) candExpandPage_ = 0u;
+    else if (candExpandPage_ >= ePages) candExpandPage_ = ePages - 1u;
+  }
+
+  bool hasRenderableGlyphs(const char* w) const {
+    if (!glyphFilter_ || !w) return true;
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(w);
+    while (*p) {
+      uint32_t cp = 0u;
+      if (*p < 0x80u) {
+        cp = *p++;
+      } else if ((*p & 0xE0u) == 0xC0u) {
+        if ((p[1] & 0xC0u) != 0x80u) return false;
+        cp = (static_cast<uint32_t>(p[0] & 0x1Fu) << 6) | static_cast<uint32_t>(p[1] & 0x3Fu);
+        if (cp < 0x80u) return false;
+        p += 2;
+      } else if ((*p & 0xF0u) == 0xE0u) {
+        if ((p[1] & 0xC0u) != 0x80u || (p[2] & 0xC0u) != 0x80u) return false;
+        cp = (static_cast<uint32_t>(p[0] & 0x0Fu) << 12) |
+             (static_cast<uint32_t>(p[1] & 0x3Fu) << 6) |
+             static_cast<uint32_t>(p[2] & 0x3Fu);
+        if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) return false;
+        p += 3;
+      } else if ((*p & 0xF8u) == 0xF0u) {
+        if ((p[1] & 0xC0u) != 0x80u || (p[2] & 0xC0u) != 0x80u || (p[3] & 0xC0u) != 0x80u) return false;
+        cp = (static_cast<uint32_t>(p[0] & 0x07u) << 18) |
+             (static_cast<uint32_t>(p[1] & 0x3Fu) << 12) |
+             (static_cast<uint32_t>(p[2] & 0x3Fu) << 6) |
+             static_cast<uint32_t>(p[3] & 0x3Fu);
+        if (cp < 0x10000u || cp > 0x10FFFFu) return false;
+        p += 4;
+      } else {
+        return false;
+      }
+      if (!glyphFilter_(cp)) return false;
     }
-    candidates_[candCount_++] = w;
+    return true;
+  }
+
+  void appendUniqueCand(const char* w, size_t maxC) {
+    if (!w || !w[0] || candCount_ >= maxC || candCount_ >= kMaxCandidates) return;
+    if (!hasRenderableGlyphs(w)) return;
+    char clean[48]{};
+    const size_t slen = strlen(w);
+    size_t n = (slen < sizeof(clean) - 1u) ? slen : (sizeof(clean) - 1u);
+    while (n > 0u && n < slen && (static_cast<uint8_t>(w[n]) & 0xC0u) == 0x80u) --n;
+    if (n == 0u) return;
+    memcpy(clean, w, n);
+    clean[n] = '\0';
+    for (size_t i = 0u; i < candCount_; ++i) {
+      if (candidates_[i] && strcmp(candidates_[i], clean) == 0) return;
+    }
+    memcpy(candText_[candCount_], clean, n + 1u);
+    candidates_[candCount_] = candText_[candCount_];
+    ++candCount_;
   }
 
   void refreshEnglishCandidates() {
@@ -1258,7 +1492,7 @@ class AdaptiveKeyboard {
     const char* matches[8]{};
     size_t n = ctxLearner_->matchAsciiPrefix(prefix, matches, 8u);
     for (size_t i = 0u; i < n && candCount_ < kMaxCandidates; ++i) {
-      candidates_[candCount_++] = matches[i];
+      appendUniqueCand(matches[i], kMaxCandidates);
     }
   }
 
@@ -1268,11 +1502,15 @@ class AdaptiveKeyboard {
     compoundCount_ = 0u;
     if (preeditLen_ == 0u) return;
     const size_t maxC = kMaxCandidates;
-    // 2..4-consonant Zhuyin initialism (2~4 字聲母簡拼: e.g. wr -> 推薦, vvs -> 謝謝你)
+    // 2..4-symbol Zhuyin initialism (2字限聲母; 3~4字支援 u/j/m 零聲母介音: e.g. ajw -> 沒問題, jr2 -> 我覺得)
     if (preeditLen_ >= 2u && preeditLen_ <= 4u) {
       bool allInit = true;
+      const bool allowMedial = (preeditLen_ >= 3u);
       for (size_t k = 0u; k < preeditLen_; ++k) {
-        if (!taurus_phrase::isZhuyinInitialDaqian(preedit_[k])) { allInit = false; break; }
+        const bool ok = allowMedial
+            ? taurus_phrase::isZhuyinLeadDaqian(preedit_[k])
+            : taurus_phrase::isZhuyinInitialDaqian(preedit_[k]);
+        if (!ok) { allInit = false; break; }
       }
       if (allInit) {
         const char* initTmp[12]{};
@@ -1281,77 +1519,79 @@ class AdaptiveKeyboard {
       }
     }
 
-    if (ctxLearner_) {
-      const char* customTmp[kMaxCandidates]{};
-      const size_t cn = ctxLearner_->lookupCustomByKey(preedit_, customTmp, maxC, false);
-      for (size_t j = 0u; j < cn; ++j) appendUniqueCand(customTmp[j], maxC);
-    }
-
     if (viterbiIme_ && viterbiIme_->isLoaded()) {
       uint16_t syls[12]{};
       const int nSyls = viterbiIme_->splitDaqianToSyllables(preedit_, syls, 12);
       if (nSyls > 0) {
         uint16_t prevUcs2 = taurus_viterbi::lastUtf8Ucs2(text_, textLen_);
         if (prevUcs2 == 0u) prevUcs2 = replyHintUcs2_;
-        auto userBoostFn = [](const char* w, void* ctx) -> int32_t {
-          auto* self = static_cast<const AdaptiveKeyboard*>(ctx);
-          int32_t b = 0;
-          if (self->ctxLearner_) {
-            uint16_t cs = self->ctxLearner_->wordScore(w);
-            if (cs > 0u) b += 480 + static_cast<int32_t>(cs > 200u ? 200u : cs) * 4;
+        int vOff = 0;
+        if (preeditLen_ >= 2u) {
+          const char lastCh = preedit_[preeditLen_ - 1u];
+          const char prevCh = preedit_[preeditLen_ - 2u];
+          if (taurus_viterbi::daqianGroup(lastCh) == 1u &&
+              taurus_viterbi::daqianGroup(prevCh) >= 2u) {
+            const int tn = viterbiIme_->collectTrailingInitialCandidates(
+                syls, nSyls, lastCh, prevUcs2, viterbiCands_, static_cast<int>(maxC), fuzzyToneEnabled_);
+            for (int j = 0; j < tn; ++j) appendUniqueCand(viterbiCands_[j], maxC);
+            vOff = tn;
           }
-          for (size_t i = 0u; i < self->mruCount_; ++i) {
-            if (strcmp(self->mru_[i].word, w) == 0) {
-              b += 360 + static_cast<int32_t>(std::min<uint16_t>(self->mru_[i].hits, 20u)) * 25;
-              break;
-            }
-          }
-          return b;
-        };
-        const int vn = viterbiIme_->collectCandidates(
-            syls, nSyls, prevUcs2, viterbiCands_, static_cast<int>(maxC),
-            userBoostFn, const_cast<AdaptiveKeyboard*>(this));
-        for (int j = 0; j < vn; ++j) appendUniqueCand(viterbiCands_[j], maxC);
+        }
+        if (vOff < static_cast<int>(maxC)) {
+          const int vn = viterbiIme_->collectCandidates(
+              syls, nSyls, prevUcs2, viterbiCands_ + vOff, static_cast<int>(maxC) - vOff, fuzzyToneEnabled_);
+          for (int j = 0; j < vn; ++j) appendUniqueCand(viterbiCands_[vOff + j], maxC);
+        }
       }
     }
 
-    if (ctxLearner_) {
-      const char* customTmp[kMaxCandidates]{};
-      const size_t cn = ctxLearner_->lookupCustomByKey(preedit_, customTmp, maxC, false);
-      for (size_t j = 0u; j < cn; ++j) appendUniqueCand(customTmp[j], maxC);
-    }
-
-    {
+    if (candCount_ < maxC) {
       const char* exactTmp[kMaxCandidates]{};
       const size_t en = lookupWithDict(preedit_, exactTmp, maxC);
       for (size_t j = 0u; j < en; ++j) appendUniqueCand(exactTmp[j], maxC);
     }
 
-    // Mobile-style 1st/2nd Zhuyin prefix prediction (immediate candidates before tone)
-    if (candCount_ < maxC && preeditLen_ >= 1u) {
-      if (ctxLearner_) {
-        const char* cPref[kMaxCandidates]{};
-        const size_t cpn = ctxLearner_->lookupCustomByKey(preedit_, cPref, maxC, true);
-        for (size_t j = 0u; j < cpn; ++j) appendUniqueCand(cPref[j], maxC);
-      }
+    // Mobile-style 1st/2nd Zhuyin prefix prediction: skip once user specifies a tone mark
+    // or when Viterbi/exact lookups already fill the primary candidate page.
+    const char lastK = preedit_[preeditLen_ - 1u];
+    const bool endsWithTone = (lastK == '3' || lastK == '4' || lastK == '6' || lastK == '7');
+    if (!endsWithTone && candCount_ < 8u && candCount_ < maxC && preeditLen_ >= 1u) {
       const char* pTmp[kMaxCandidates]{};
       const size_t pn = prefixLookupWithDict(preedit_, pTmp, maxC);
       for (size_t j = 0u; j < pn; ++j) appendUniqueCand(pTmp[j], maxC);
     }
 
-    // Fuzzy Zhuyin fallback (ㄓ/ㄗ, ㄔ/ㄘ, ㄕ/ㄙ, ㄣ/ㄥ, ㄢ/ㄤ)
-    if (fuzzyToneEnabled_ && candCount_ < maxC) {
+    // Fuzzy Zhuyin + tone-relaxed fallback (P1-6)
+    if (fuzzyToneEnabled_ && candCount_ < 8u && candCount_ < maxC) {
+      if (endsWithTone && preeditLen_ >= 2u) {
+        char baseKey[kMaxPreeditKeys + 1u]{};
+        memcpy(baseKey, preedit_, preeditLen_ - 1u);
+        baseKey[preeditLen_ - 1u] = '\0';
+        const char* tTmp[kMaxCandidates]{};
+        static constexpr char kAltTones[] = {'\0', '6', '3', '4', '7'};
+        for (char at : kAltTones) {
+          if (at == lastK) continue;
+          char altKey[kMaxPreeditKeys + 2u]{};
+          if (at) snprintf(altKey, sizeof(altKey), "%s%c", baseKey, at);
+          else snprintf(altKey, sizeof(altKey), "%s", baseKey);
+          const size_t tn = lookupWithDict(altKey, tTmp, maxC);
+          for (size_t j = 0u; j < tn; ++j) appendUniqueCand(tTmp[j], maxC);
+        }
+      }
       static constexpr char kFuzA[] = {'5', 'y', 't', 'h', 'g', 'n', 'p', '/', '0', ';'};
       static constexpr char kFuzB[] = {'y', '5', 'h', 't', 'n', 'g', '/', 'p', ';', '0'};
       char fuz[kMaxPreeditKeys + 1u]{};
       const char* tmp[kMaxCandidates]{};
+      memcpy(fuz, preedit_, preeditLen_ + 1u);
       for (size_t pos = 0u; pos < preeditLen_ && candCount_ < maxC; ++pos) {
-        for (size_t fp = 0u; fp < sizeof(kFuzA) && candCount_ < maxC; ++fp) {
-          if (preedit_[pos] == kFuzA[fp]) {
-            memcpy(fuz, preedit_, preeditLen_ + 1u);
+        const char orig = fuz[pos];
+        for (size_t fp = 0u; fp < sizeof(kFuzA); ++fp) {
+          if (orig == kFuzA[fp]) {
             fuz[pos] = kFuzB[fp];
             const size_t n = lookupWithDict(fuz, tmp, maxC);
             for (size_t j = 0u; j < n; ++j) appendUniqueCand(tmp[j], maxC);
+            fuz[pos] = orig;
+            break;  // kFuzA entries are unique; skip remaining fuzzy table scan.
           }
         }
       }
@@ -1367,11 +1607,25 @@ class AdaptiveKeyboard {
         memcpy(right, preedit_ + sp, preeditLen_ - sp + 1u);
         const char* cL[2]{};
         const char* cR[2]{};
-        if (lookupWithDict(left, cL, 2u) > 0u && lookupWithDict(right, cR, 2u) > 0u && cL[0] && cR[0]) {
-          char* slot = compoundBuf_[compoundCount_];
-          snprintf(slot, sizeof(compoundBuf_[0]), "%s%s", cL[0], cR[0]);
-          ++compoundCount_;
-          appendUniqueCand(slot, maxC);
+        const size_t nL = lookupWithDict(left, cL, 2u);
+        const size_t nR = lookupWithDict(right, cR, 2u);
+        if (nL > 0u && nR > 0u && cL[0] && cR[0]) {
+          for (size_t li = 0u; li < nL && compoundCount_ < kMaxCompoundSlots && candCount_ < maxC; ++li) {
+            for (size_t ri = 0u; ri < nR && compoundCount_ < kMaxCompoundSlots && candCount_ < maxC; ++ri) {
+              if (!cL[li] || !cR[ri]) continue;
+              char* slot = compoundBuf_[compoundCount_];
+              const size_t l1 = strlen(cL[li]);
+              const size_t l2 = strlen(cR[ri]);
+              if (l1 + l2 < sizeof(compoundBuf_[0])) {
+                memcpy(slot, cL[li], l1);
+                memcpy(slot + l1, cR[ri], l2 + 1u);
+                ++compoundCount_;
+                appendUniqueCand(slot, maxC);
+              }
+            }
+          }
+          // Always offer top single-char fallbacks for first syllable when Viterbi is unavailable
+          for (size_t li = 0u; li < nL && candCount_ < maxC; ++li) appendUniqueCand(cL[li], maxC);
         }
       }
     }
@@ -1394,9 +1648,16 @@ class AdaptiveKeyboard {
           const char* c3[1]{};
           if (lookupWithDict(p2, c2, 1u) > 0u && lookupWithDict(p3, c3, 1u) > 0u && c2[0] && c3[0]) {
             char* slot = compoundBuf_[compoundCount_];
-            snprintf(slot, sizeof(compoundBuf_[0]), "%s%s%s", c1[0], c2[0], c3[0]);
-            ++compoundCount_;
-            appendUniqueCand(slot, maxC);
+            const size_t l1 = strlen(c1[0]);
+            const size_t l2 = strlen(c2[0]);
+            const size_t l3 = strlen(c3[0]);
+            if (l1 + l2 + l3 < sizeof(compoundBuf_[0])) {
+              memcpy(slot, c1[0], l1);
+              memcpy(slot + l1, c2[0], l2);
+              memcpy(slot + l1 + l2, c3[0], l3 + 1u);
+              ++compoundCount_;
+              appendUniqueCand(slot, maxC);
+            }
           }
         }
       }
@@ -1409,8 +1670,8 @@ class AdaptiveKeyboard {
  public:
   static constexpr size_t kMaxMruEntries = 32u;
   struct MruEntry {
-    char key[32]{};
-    char word[48]{};
+    char key[25]{};
+    char word[16]{};
     uint16_t hits = 0u;
   };
 
@@ -1436,7 +1697,7 @@ class AdaptiveKeyboard {
       const char* nl = strchr(p, '\n');
       const size_t lineLen = nl ? static_cast<size_t>(nl - p) : strlen(p);
       if (lineLen > 0u) {
-        char line[96]{};
+        char line[64]{};
         const size_t cp = (lineLen < sizeof(line) - 1u) ? lineLen : (sizeof(line) - 1u);
         memcpy(line, p, cp);
         char* t1 = strchr(line, '\t');
@@ -1444,13 +1705,22 @@ class AdaptiveKeyboard {
         if (t1 && t2) {
           *t1 = '\0';
           *t2 = '\0';
-          char* endp = nullptr;
-          const unsigned long hv = strtoul(t2 + 1, &endp, 10);
-          const unsigned h = (endp != (t2 + 1)) ? static_cast<unsigned>(hv) : 0u;
-          if (line[0] && (t1 + 1)[0] && h > 0u) {
+          char* hend = nullptr;
+          const long hv = strtol(t2 + 1, &hend, 10);
+          const bool hok = (hend != t2 + 1) && (*hend == '\0' || *hend == '\r') && hv > 0L;
+          const unsigned h = hok ? static_cast<unsigned>(hv > 65000L ? 65000L : hv) : 0u;
+          const size_t kl = strlen(line);
+          if (line[0] && kl < sizeof(MruEntry::key) && (t1 + 1)[0] && h > 0u) {
             MruEntry& e = mru_[mruCount_++];
-            snprintf(e.key, sizeof(e.key), "%.31s", line);
-            snprintf(e.word, sizeof(e.word), "%.47s", t1 + 1);
+            memcpy(e.key, line, kl + 1u);
+            const char* wsrc = t1 + 1;
+            size_t wl = strlen(wsrc);
+            if (wl >= sizeof(e.word)) {
+              wl = sizeof(e.word) - 1u;
+              while (wl > 0u && (static_cast<uint8_t>(wsrc[wl]) & 0xC0u) == 0x80u) --wl;
+            }
+            memcpy(e.word, wsrc, wl);
+            e.word[wl] = '\0';
             e.hits = static_cast<uint16_t>(h > 65000u ? 65000u : h);
           }
         }
@@ -1462,6 +1732,7 @@ class AdaptiveKeyboard {
 
   void recordMru(const char* key, const char* word) {
     if (!key || !key[0] || !word || !word[0]) return;
+    if (strlen(key) >= sizeof(MruEntry::key)) return;
     const size_t wlen = strlen(word);
     if (wlen >= sizeof(MruEntry::word)) return;
     for (size_t i = 0u; i < mruCount_; ++i) {
@@ -1488,7 +1759,7 @@ class AdaptiveKeyboard {
     if (!ctxLearner_ || candCount_ <= 1u) return;
     size_t front = 0u;
     for (size_t c = 0u; c < candCount_ && front < candCount_; ++c) {
-      if (candidates_[c] && ctxLearner_->wordScore(candidates_[c]) > 0u) {
+      if (candidates_[c] && ctxLearner_->containsWord(candidates_[c])) {
         if (c != front) {
           const char* tmp = candidates_[c];
           for (size_t s = c; s > front; --s) candidates_[s] = candidates_[s - 1u];
@@ -1496,16 +1767,6 @@ class AdaptiveKeyboard {
         }
         ++front;
       }
-    }
-    for (size_t i = 1u; i < front; ++i) {
-      const char* key = candidates_[i];
-      uint16_t ks = ctxLearner_->wordScore(key);
-      size_t j = i;
-      while (j > 0u && ctxLearner_->wordScore(candidates_[j - 1u]) < ks) {
-        candidates_[j] = candidates_[j - 1u];
-        --j;
-      }
-      candidates_[j] = key;
     }
   }
 
@@ -1549,6 +1810,9 @@ class AdaptiveKeyboard {
 
   const ZhuyinDict* dict_ = nullptr;
   const taurus_viterbi::TaurusViterbiIme* viterbiIme_ = nullptr;
+  GlyphFilterFn glyphFilter_ = nullptr;
+  bool fuzzyToneEnabled_ = false;
+  int maxCandBarSlots_ = 0;
   uint16_t replyHintUcs2_ = 0u;
   char viterbiCands_[kMaxCandidates][48]{};
   const taurus_phrase::SdPhraseStore* sdStore_ = nullptr;
@@ -1570,10 +1834,9 @@ class AdaptiveKeyboard {
   char preedit_[kMaxPreeditKeys + 1u]{};
   size_t preeditLen_ = 0u;
   const char* candidates_[kMaxCandidates]{};
+  char candText_[kMaxCandidates][48]{};
   size_t candCount_ = 0u;
   size_t candPage_ = 0u;
-  bool fuzzyToneEnabled_ = true;
-  int maxCandBarSlots_ = 0;
   bool candExpanded_ = false;
   size_t candExpandPage_ = 0u;
   bool allowHandwriting_ = false;  // Disabled by default in public v2.9.33 release (WIP)
@@ -1685,12 +1948,17 @@ inline int handleUnifiedTouch(AdaptiveKeyboard& k, int8_t& activeGroup,
   const auto g = computeGboardGeom(lm);
   const auto layer = k.layer();
 
+  // Shared candidate bar expand-toggle width (kept in sync between touch hit-test and renderer).
+  constexpr int kCandExpandButtonW = 56;
+
   // 1. Candidate bar (Handwriting candidates OR Zhuyin candidates + far-right '∨'/'∧' expand toggle)
-  if (tapY >= lm.candidateBarRect.y && tapY <= lm.candidateBarRect.y + lm.candidateBarRect.h) {
+  if (tapY >= lm.candidateBarRect.y && tapY < lm.candidateBarRect.y + lm.candidateBarRect.h &&
+      tapX >= lm.candidateBarRect.x && tapX < lm.candidateBarRect.x + lm.candidateBarRect.w) {
+    const int relX = tapX - lm.candidateBarRect.x;
     if (layer == Layer::Handwriting && hwPad && hwPad->candidateCount() > 0u) {
-      const int slots = std::max<int>(1, lm.candidateSlots);
-      const int slotW = std::max(1, lm.candidateBarRect.w / slots);
-      const int idx = (tapX - lm.candidateBarRect.x) / slotW;
+      const int slots = std::max<int>(1, static_cast<int>(k.effectiveCandSlots()));
+      const int barW = std::max(1, static_cast<int>(lm.candidateBarRect.w));
+      const int idx = ((relX + 1) * slots - 1) / barW;
       if (idx >= 0 && static_cast<size_t>(idx) < hwPad->candidateCount()) {
         k.appendSymbolUtf8(hwPad->candidate(static_cast<size_t>(idx)));
         hwPad->clear();
@@ -1699,7 +1967,7 @@ inline int handleUnifiedTouch(AdaptiveKeyboard& k, int8_t& activeGroup,
     }
     const size_t cnt = k.candidateCount();
     if (cnt > 0u) {
-      const int expW = 54;
+      const int expW = kCandExpandButtonW;
       const int expX = lm.candidateBarRect.x + lm.candidateBarRect.w - expW;
       if (tapX >= expX) {
         k.toggleCandExpanded();
@@ -1707,9 +1975,8 @@ inline int handleUnifiedTouch(AdaptiveKeyboard& k, int8_t& activeGroup,
       }
       const int stripW = std::max(1, lm.candidateBarRect.w - expW);
       const int visN = static_cast<int>(k.visibleCandidateCount());
-      const int slots = std::max<int>(1, visN > 0 ? visN : 1);
-      const int slotW = std::max(1, stripW / slots);
-      const int idx = (tapX - lm.candidateBarRect.x) / slotW;
+      const int slots = std::max<int>(1, static_cast<int>(k.effectiveCandSlots()));
+      const int idx = ((relX + 1) * slots - 1) / stripW;
       if (idx >= 0 && idx < visN) {
         k.selectVisibleCandidate(static_cast<size_t>(idx));
       }
@@ -1718,7 +1985,8 @@ inline int handleUnifiedTouch(AdaptiveKeyboard& k, int8_t& activeGroup,
   }
 
   // 2. Very bottom Gboard Navigation Strip: [∨ 收合/鍵盤]  ([◀ 1/N ▶] when expanded)  [🌐 注音/ABC/手寫/符號]
-  if (tapY >= g.navY) {
+  if (tapY >= g.navY && tapY < g.navY + g.navH &&
+      tapX >= g.kx && tapX < g.kx + g.kw) {
     if (tapX <= g.kx + g.navCollapseW) {
       if (k.isCandExpanded()) {
         k.setCandExpanded(false);
@@ -1740,11 +2008,18 @@ inline int handleUnifiedTouch(AdaptiveKeyboard& k, int8_t& activeGroup,
 
   // 3. Expanded Candidate Grid Overlay (covers keyboard rows + action row when open)
   if (k.isCandExpanded() && tapY >= g.ky && tapY < g.navY) {
+    const int ovW = std::max(1, g.kw);
     const int ovH = std::max(1, g.navY - g.ky);
+    if (tapX < g.kx || tapX >= g.kx + ovW) {
+      return 0;
+    }
     const int cols = lm.landscape ? 8 : 6;
     const int rows = 4;
-    const int col = std::min(cols - 1, std::max(0, (tapX - g.kx) * cols / std::max(1, g.kw)));
-    const int row = std::min(rows - 1, std::max(0, (tapY - g.ky) * rows / ovH));
+    const int relX = tapX - g.kx;
+    const int relY = tapY - g.ky;
+    // Exact integer inverse of renderer bounds x0 = kx + (c * kw) / cols, y0 = ky + (r * ovH) / rows.
+    const int col = std::min(cols - 1, std::max(0, ((relX + 1) * cols - 1) / ovW));
+    const int row = std::min(rows - 1, std::max(0, ((relY + 1) * rows - 1) / ovH));
     const size_t base = k.candExpandPage() * static_cast<size_t>(rows * cols);
     const size_t idx = base + static_cast<size_t>(row * cols + col);
     if (idx < k.candidateCount()) {
@@ -1757,6 +2032,7 @@ inline int handleUnifiedTouch(AdaptiveKeyboard& k, int8_t& activeGroup,
 
   // 4. Row 5 Gboard Main Action Row: [?123/ABC] [，/SymPg] [Space/注音/清除] [ㄦ/.] [⌫] [↵送出]
   if (tapY >= g.actY && tapY < g.navY) {
+    if (tapX < g.kx || tapX >= g.kx + g.kw) return 0;
     int btnIdx = 5;
     for (int i = 0; i < 6; ++i) {
       if (tapX < g.actX[i] + g.actW[i]) {
@@ -1803,11 +2079,15 @@ inline int handleUnifiedTouch(AdaptiveKeyboard& k, int8_t& activeGroup,
     if (layer == Layer::Handwriting) return 0;
     const int safeKw = std::max(1, g.kw);
     const int safeGridH = std::max(1, g.gridH);
+    if (tapX < g.kx || tapX >= g.kx + safeKw) return 0;
+    const int relX = tapX - g.kx;
+    const int relY = tapY - g.ky;
     const int numRows = (layer == Layer::Zhuyin) ? 4 : 3;
-    int row = (tapY - g.ky) * numRows / safeGridH;
+    // Exact integer inverse of renderer bounds x0 = kx + (c * kw) / cols, y0 = ky + (r * gridH) / rows.
+    int row = ((relY + 1) * numRows - 1) / safeGridH;
     if (row < 0) row = 0; else if (row >= numRows) row = numRows - 1;
     if (layer == Layer::Symbols && (k.symPage() == 1u || k.symPage() == 2u)) {
-      int col = (tapX - g.kx) * 10 / safeKw;
+      int col = ((relX + 1) * 10 - 1) / safeKw;
       if (col < 0) col = 0; else if (col > 9) col = 9;
       const char* const* tbl = (k.symPage() == 2u) ? kSharedSymZh : kSharedSym2;
       k.appendSymbolUtf8(tbl[row * 10 + col]);
@@ -1815,7 +2095,7 @@ inline int handleUnifiedTouch(AdaptiveKeyboard& k, int8_t& activeGroup,
     }
     if (layer == Layer::English && row == 2) {
       // Row 3 English: [⇧ Shift] + z x c v b n m (8 slots)
-      int col = (tapX - g.kx) * 8 / safeKw;
+      int col = ((relX + 1) * 8 - 1) / safeKw;
       if (col < 0) col = 0; else if (col > 7) col = 7;
       if (col == 0) {
         k.setShift(!k.isShift());
@@ -1830,7 +2110,7 @@ inline int handleUnifiedTouch(AdaptiveKeyboard& k, int8_t& activeGroup,
                              ? kSharedRowsZh[row]
                              : ((layer == Layer::English) ? kSharedRowsEn[row] : kSharedRowsSym1[row]);
     const int cols = static_cast<int>(strlen(rowStr));
-    int col = (tapX - g.kx) * cols / safeKw;
+    int col = ((relX + 1) * std::max(1, cols) - 1) / safeKw;
     if (col < 0) col = 0; else if (col >= cols) col = cols - 1;
     if (col >= 0 && col < cols) {
       k.pressKey(rowStr[col]);
@@ -1852,6 +2132,15 @@ inline void drawVectorChevron(UiT& ui, int cx, int cy, bool up, uint8_t tone) {
   ui.drawLine(cx, cy - dy, cx + 6, cy + dy, tone);
   ui.drawLine(cx - 6, cy + dy + 1, cx, cy - dy + 1, tone);
   ui.drawLine(cx, cy - dy + 1, cx + 6, cy + dy + 1, tone);
+}
+
+template <typename UiT>
+inline void drawVectorNextArrow(UiT& ui, int cx, int cy, uint8_t tone) {
+  // Crisp solid right-pointing triangle (replaces U+25B6 ▶ which is absent in FONT_M20)
+  for (int col = 0; col <= 8; ++col) {
+    const int half = 8 - col;
+    ui.fillRect(cx - 4 + col, cy - half, 1, half * 2 + 1, tone);
+  }
 }
 
 template <typename UiT>
@@ -1935,9 +2224,10 @@ inline void drawGboardKeyboard(UiT& ui, const AdaptiveKeyboard& k, bool isEn,
 
   // 1. Candidate Bar (with vector '∨'/'∧' expand toggle on far right)
   if (!skipCandidateBar) {
+    ui.fillRect(0, cr.y, lm.screenW, cr.h, sticky_ui_theme::G0);
     ui.fillRect(0, cr.y + cr.h - 1, lm.screenW, 1, sticky_ui_theme::G3);
     if (layer == Layer::Handwriting && hwPad && hwPad->candidateCount() > 0u) {
-      const int slots = std::max<int>(1, lm.candidateSlots);
+      const int slots = std::max<int>(1, static_cast<int>(k.effectiveCandSlots()));
       const size_t showN = std::min(hwPad->candidateCount(), static_cast<size_t>(slots));
       for (size_t i = 0u; i < showN; ++i) {
         const int x0 = cr.x + (static_cast<int>(i) * cr.w) / slots;
@@ -1947,11 +2237,12 @@ inline void drawGboardKeyboard(UiT& ui, const AdaptiveKeyboard& k, bool isEn,
         ui.drawCenteredText(x0 + sw / 2, cr.y + (cr.h - 28) / 2, true, sticky_ui_theme::G3, hwPad->candidate(i));
       }
     } else if (k.candidateCount() > 0u) {
-      const int expW = 56;
+      constexpr int kCandExpandButtonW = 56;
+      const int expW = kCandExpandButtonW;
       const int expX = cr.x + cr.w - expW;
       const int stripW = std::max(1, cr.w - expW);
       const size_t showN = k.visibleCandidateCount();
-      const int slots = std::max<int>(1, static_cast<int>(showN));
+      const int slots = std::max<int>(1, static_cast<int>(k.effectiveCandSlots()));
       for (size_t i = 0u; i < showN; ++i) {
         const int x0 = cr.x + (static_cast<int>(i) * stripW) / slots;
         const int x1 = cr.x + (static_cast<int>(i + 1u) * stripW) / slots;
@@ -1959,7 +2250,11 @@ inline void drawGboardKeyboard(UiT& ui, const AdaptiveKeyboard& k, bool isEn,
         if (i > 0u) ui.fillRect(x0, cr.y + 10, 1, cr.h - 20, sticky_ui_theme::G3);
         const char* cand = k.visibleCandidate(i);
         if (cand) {
-          ui.drawCenteredText(x0 + sw / 2, cr.y + (cr.h - 28) / 2, true, sticky_ui_theme::G3, cand);
+          if (strcmp(cand, "▶") == 0) {
+            drawVectorNextArrow(ui, x0 + sw / 2, cr.y + cr.h / 2, sticky_ui_theme::G3);
+          } else {
+            ui.drawCenteredText(x0 + sw / 2, cr.y + (cr.h - 28) / 2, true, sticky_ui_theme::G3, cand);
+          }
           if (i == 0u && k.candidatePage() == 0u && layer == Layer::Zhuyin) {
             ui.fillRect(x0 + 8, cr.y + cr.h - 8, std::max(8, sw - 16), 2, sticky_ui_theme::G3);
           }
@@ -1977,13 +2272,15 @@ inline void drawGboardKeyboard(UiT& ui, const AdaptiveKeyboard& k, bool isEn,
       }
     } else {
       const char* hint = (layer == Layer::Zhuyin)
-                             ? (isEn ? "Zhuyin" : "注音")
+                             ? ""
                              : ((layer == Layer::English)
                                     ? (k.isShift() ? "ABC (SHIFT)" : "English")
                                     : ((layer == Layer::Handwriting)
                                            ? (isEn ? "Handwriting" : "手寫辨識")
                                            : (k.symPage() == 2u ? "標點符號" : (k.symPage() == 1u ? "#+=" : "123"))));
-      ui.drawText(cr.x + 10, cr.y + (cr.h - 22) / 2, false, sticky_ui_theme::FG_PRIMARY, hint);
+      if (hint[0]) {
+        ui.drawText(cr.x + 10, cr.y + (cr.h - 22) / 2, false, sticky_ui_theme::FG_PRIMARY, hint);
+      }
     }
   }
 
@@ -2013,7 +2310,7 @@ inline void drawGboardKeyboard(UiT& ui, const AdaptiveKeyboard& k, bool isEn,
   } else {
     if (layer == Layer::Handwriting) {
       ui.drawRect(g.kx + 2, g.ky + 2, g.kw - 4, g.gridH - 4, sticky_ui_theme::G3);
-      if (!hwPad || !hwPad->hasLiveInk()) {
+      if (!hwPad || hwPad->strokeCount() == 0u) {
         if (lm.landscape) {
           ui.drawCenteredText(g.kx + g.kw / 2, g.ky + g.gridH / 2 - 12, false, sticky_ui_theme::FG_PRIMARY,
                               isEn ? "Write here (Auto: 0-9/A-Z Offline, CJK Online)" : "手寫區（自動分流：英數離線 / 國字連網）");
@@ -2024,15 +2321,12 @@ inline void drawGboardKeyboard(UiT& ui, const AdaptiveKeyboard& k, bool isEn,
                               isEn ? "0-9/A-Z Offline · CJK Online" : "英數離線 · 國字連網");
         }
       } else {
-        auto drawInkLine = [&](int16_t ax, int16_t ay, int16_t bx, int16_t by) {
-          ui.drawLine(ax, ay, bx, by, sticky_ui_theme::G3);
-        };
         for (uint8_t si = 0u; si < hwPad->strokeCount(); ++si) {
-          sticky_handwriting::drawStrokePoints(hwPad->stroke(si), drawInkLine);
-        }
-        // Render the in-progress stroke live before finger-up.
-        if (hwPad->isActive() && hwPad->activeStroke().count > 0u) {
-          sticky_handwriting::drawStrokePoints(hwPad->activeStroke(), drawInkLine);
+          const auto& st = hwPad->stroke(si);
+          for (uint8_t pi = 1u; pi < st.count; ++pi) {
+            ui.drawLine(st.pts[pi - 1u].x, st.pts[pi - 1u].y, st.pts[pi].x, st.pts[pi].y, sticky_ui_theme::G3);
+            ui.drawLine(st.pts[pi - 1u].x + 1, st.pts[pi - 1u].y, st.pts[pi].x + 1, st.pts[pi].y, sticky_ui_theme::G3);
+          }
         }
       }
     } else {
@@ -2132,8 +2426,8 @@ inline void drawGboardKeyboard(UiT& ui, const AdaptiveKeyboard& k, bool isEn,
       if (i == 4) {
         drawVectorBackspace(ui, cx, cy, fg);
       } else if (i == 5 && confirmOnly) {
-        if (!inv) ui.drawRect(g.actX[i] + 6, g.actY + 5, g.actW[i] - 12, g.actH - 10, sticky_ui_theme::G3);
         if (hasPendingPick) {
+          if (!inv) ui.drawRect(g.actX[i] + 6, g.actY + 5, g.actW[i] - 12, g.actH - 10, sticky_ui_theme::G3);
           drawVectorCheck(ui, cx, cy, fg);
         } else {
           ui.drawCenteredText(cx, actTxtY, true, fg, (layer == Layer::English) ? "." : "。");
@@ -2167,9 +2461,10 @@ inline void drawGboardKeyboard(UiT& ui, const AdaptiveKeyboard& k, bool isEn,
   ui.drawCenteredText(g.navLangX + g.navLangW / 2 + 15, navTxtY, true, sticky_ui_theme::G3, langLbl);
 }
 
+
 inline ZhuyinDict& sharedZhuyinDict() {
-  static ZhuyinDict inst;
-  return inst;
+  static ZhuyinDict dict;
+  return dict;
 }
 
 }  // namespace sticky_keyboard

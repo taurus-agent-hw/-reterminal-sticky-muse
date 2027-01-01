@@ -567,6 +567,42 @@ static constexpr AssocEntry kAssoc2Table[] = {
     {"韌體", "更新 版本 燒錄 回滾"},
     {"觸控", "靈敏 偏移 去抖 校正"},
     {"快照", "建立 還原 備份 比對"},
+    {"連線", "成功 失敗 逾時 穩定"},
+    {"配對", "成功 失敗 解除 裝置"},
+    {"藍牙", "開啟 關閉 連線 配對"},
+    {"訊號", "微弱 穩定 中斷 強度"},
+    {"帳號", "登入 登出 綁定 密碼"},
+    {"鬧鐘", "設定 響起 關閉 延後"},
+    {"計時", "開始 暫停 結束 重置"},
+    {"待辦", "清單 事項 完成 新增"},
+    {"筆記", "新增 編輯 搜尋 同步"},
+    {"書籤", "新增 移除 分類 同步"},
+    {"收藏", "清單 取消 加入 檢視"},
+    {"歷史", "紀錄 查詢 清除 瀏覽"},
+    {"音量", "調高 調低 靜音 設定"},
+    {"靜音", "開啟 關閉 模式 狀態"},
+    {"播放", "暫停 停止 繼續 列表"},
+    {"閱讀", "模式 進度 書籤 紀錄"},
+    {"書架", "新增 移除 排序 同步"},
+    {"章節", "切換 目錄 上一 下一"},
+    {"燈光", "開啟 關閉 調亮 調暗"},
+    {"開關", "切換 狀態 控制 排程"},
+    {"溫度", "設定 偏高 偏低 偵測"},
+    {"濕度", "偏高 偏低 除濕 偵測"},
+    {"空調", "開啟 關閉 溫度 除濕"},
+    {"門鎖", "上鎖 解鎖 狀態 警報"},
+    {"窗簾", "開啟 關閉 半開 排程"},
+    {"插座", "開啟 關閉 功率 排程"},
+    {"攝影", "鏡頭 錄影 畫面 回放"},
+    {"錄影", "開始 停止 回放 存檔"},
+    {"感測", "數據 數值 狀態 異常"},
+    {"警報", "觸發 解除 聲音 通知"},
+    {"巡檢", "任務 排程 紀錄 狀態"},
+    {"定位", "開啟 關閉 誤差 更新"},
+    {"導航", "路線 時間 規劃 結束"},
+    {"交通", "路況 資訊 轉乘 時間"},
+    {"停車", "位置 費用 空位 紀錄"},
+    {"發票", "載具 統編 明細 對獎"},
 };
 
 /* Built-in 2-consonant Zhuyin initialism table (雙字聲母簡拼: e.g. ㄊㄐ = wr -> 推薦 統計 條件) */
@@ -831,16 +867,23 @@ inline void normalizeDictKey(const char *src, char *dst, size_t dstCap)
             dst[out++] = dk;
             p += adv;
         } else {
-            /* Non-Bopomofo UTF-8 (e.g. CJK lead char): copy raw */
+            /* Non-Bopomofo UTF-8 (e.g. CJK lead char): copy raw without advancing past NUL */
             size_t clen = 1;
             uint8_t c = static_cast<uint8_t>(*p);
             if ((c & 0xE0u) == 0xC0u) clen = 2;
             else if ((c & 0xF0u) == 0xE0u) clen = 3;
             else if ((c & 0xF8u) == 0xF0u) clen = 4;
-            for (size_t k = 0; k < clen && p[k] && out + 1 < dstCap; ++k) {
+            size_t avail = 0;
+            while (avail < clen && p[avail] != '\0') ++avail;
+            if (avail < clen) {
+                /* Truncated UTF-8 sequence at end of input: stop cleanly without OOB read */
+                break;
+            }
+            if (out + avail >= dstCap) break;
+            for (size_t k = 0; k < avail; ++k) {
                 dst[out++] = p[k];
             }
-            p += clen;
+            p += avail;
         }
     }
     dst[out] = '\0';
@@ -909,7 +952,13 @@ class SdPhraseStore {
             return false;
         }
         size_t got = fread(buf, 1, rawSz, fp);
+        const bool io_err = (ferror(fp) != 0) || (got != rawSz);
         fclose(fp);
+        if (io_err) {
+            freePsram(buf);
+            freePsram(ents);
+            return false;
+        }
         buf[got] = '\0';
 
         textBuf_ = buf;
@@ -963,7 +1012,6 @@ class SdPhraseStore {
     size_t lookup(const char *key, const char **outWords, size_t maxOut) const
     {
         if (!loaded_ || !key || !key[0] || !outWords || maxOut == 0) return 0;
-        static char s_sdRing[16][24];
         size_t cnt = 0;
         for (size_t i = 0; i < entryCount_ && cnt < maxOut; ++i) {
             const char *ek = textBuf_ + entries_[i].keyOff;
@@ -974,10 +1022,10 @@ class SdPhraseStore {
                 if (!*vp) break;
                 size_t len = 0;
                 while (vp[len] && vp[len] != ' ' && vp[len] != '\t') ++len;
-                if (len > 0 && len < sizeof(s_sdRing[0])) {
-                    memcpy(s_sdRing[cnt], vp, len);
-                    s_sdRing[cnt][len] = '\0';
-                    outWords[cnt] = s_sdRing[cnt];
+                if (len > 0 && len < sizeof(lookupRing_[0])) {
+                    memcpy(lookupRing_[cnt], vp, len);
+                    lookupRing_[cnt][len] = '\0';
+                    outWords[cnt] = lookupRing_[cnt];
                     ++cnt;
                 }
                 vp += len;
@@ -1015,6 +1063,7 @@ class SdPhraseStore {
     Entry *entries_ = nullptr;
     size_t entryCount_ = 0;
     bool loaded_ = false;
+    mutable char lookupRing_[16][24]{};
 };
 
 /* ===== Conversational Context Learner (Learns phrases from Muse replies & clicks) ===== */
@@ -1023,74 +1072,77 @@ class ContextLearner {
     static constexpr size_t kMaxWords = 48u;
     struct LearnedWord {
         char word[16]{};
-        char key[20]{};
         uint16_t score = 0;
     };
 
     void clear() { count_ = 0; }
     size_t count() const { return count_; }
 
-    uint16_t wordScore(const char *w) const
+    static bool isValidUtf8(const char *s, size_t len)
     {
-        if (!w || !w[0]) return 0u;
-        for (size_t i = 0; i < count_; ++i) {
-            if (strcmp(words_[i].word, w) == 0) return words_[i].score;
+        size_t i = 0;
+        while (i < len) {
+            uint8_t b = static_cast<uint8_t>(s[i]);
+            size_t cl = 1u;
+            if (b < 0x80u) {
+                if (b < 0x20u || b == 0x7Fu) return false;
+            } else if ((b & 0xE0u) == 0xC0u) {
+                cl = 2u;
+                if (i + 1u >= len || (static_cast<uint8_t>(s[i + 1u]) & 0xC0u) != 0x80u) return false;
+                uint32_t cp = ((b & 0x1Fu) << 6) | (static_cast<uint8_t>(s[i + 1u]) & 0x3Fu);
+                if (cp < 0x80u) return false;
+            } else if ((b & 0xF0u) == 0xE0u) {
+                cl = 3u;
+                if (i + 2u >= len || (static_cast<uint8_t>(s[i + 1u]) & 0xC0u) != 0x80u ||
+                    (static_cast<uint8_t>(s[i + 2u]) & 0xC0u) != 0x80u) return false;
+                uint32_t cp = ((b & 0x0Fu) << 12) | ((static_cast<uint8_t>(s[i + 1u]) & 0x3Fu) << 6) |
+                              (static_cast<uint8_t>(s[i + 2u]) & 0x3Fu);
+                if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) return false;
+            } else if ((b & 0xF8u) == 0xF0u) {
+                cl = 4u;
+                if (i + 3u >= len || (static_cast<uint8_t>(s[i + 1u]) & 0xC0u) != 0x80u ||
+                    (static_cast<uint8_t>(s[i + 2u]) & 0xC0u) != 0x80u ||
+                    (static_cast<uint8_t>(s[i + 3u]) & 0xC0u) != 0x80u) return false;
+                uint32_t cp = ((b & 0x07u) << 18) | ((static_cast<uint8_t>(s[i + 1u]) & 0x3Fu) << 12) |
+                              ((static_cast<uint8_t>(s[i + 2u]) & 0x3Fu) << 6) |
+                              (static_cast<uint8_t>(s[i + 3u]) & 0x3Fu);
+                if (cp < 0x10000u || cp > 0x10FFFFu) return false;
+            } else {
+                return false;
+            }
+            i += cl;
         }
-        return 0u;
+        return i == len;
     }
 
     void boostWord(const char *w, uint16_t delta = 2u)
     {
-        if (!w || !w[0]) return;
+        if (!w || !w[0] || delta == 0u) return;
         const size_t len = strlen(w);
         const char c0 = w[0];
         bool isAscii = (static_cast<unsigned char>(c0) < 0x80u);
         if ((isAscii ? (len < 2u) : (len < 4u)) || len >= sizeof(LearnedWord::word)) return; /* >= 2 CJK chars */
-        const char c1 = w[1];
-        const char c2 = w[2];
-        if (c2 == '\0') {
-            for (size_t i = 0; i < count_; ++i) {
-                const char *cw = words_[i].word;
-                if (cw[0] == c0 && cw[1] == c1 && cw[2] == '\0') {
-                    if (words_[i].score + delta < 60000u) words_[i].score += delta;
-                    if (i > 0 && words_[i].score >= words_[i - 1].score) {
-                        LearnedWord cur = words_[i];
-                        size_t j = i;
-                        while (j > 0 && cur.score >= words_[j - 1].score) {
-                            words_[j] = words_[j - 1];
-                            --j;
-                        }
-                        words_[j] = cur;
+        if (!isValidUtf8(w, len)) return;
+        for (size_t i = 0; i < count_; ++i) {
+            if (strcmp(words_[i].word, w) == 0) {
+                uint32_t nextSc = static_cast<uint32_t>(words_[i].score) + delta;
+                words_[i].score = static_cast<uint16_t>(nextSc > 60000u ? 60000u : nextSc);
+                if (i > 0 && words_[i].score >= words_[i - 1].score) {
+                    LearnedWord cur = words_[i];
+                    size_t j = i;
+                    while (j > 0 && cur.score >= words_[j - 1].score) {
+                        words_[j] = words_[j - 1];
+                        --j;
                     }
-                    return;
+                    words_[j] = cur;
                 }
-            }
-        } else {
-            const uint32_t lead3 = static_cast<uint32_t>(static_cast<uint8_t>(c0)) |
-                                   (static_cast<uint32_t>(static_cast<uint8_t>(c1)) << 8) |
-                                   (static_cast<uint32_t>(static_cast<uint8_t>(c2)) << 16);
-            for (size_t i = 0; i < count_; ++i) {
-                const char *cw = words_[i].word;
-                uint32_t cw4 = 0u;
-                memcpy(&cw4, cw, 4u);
-                if ((cw4 & 0x00FFFFFFu) == lead3 && strcmp(cw + 3u, w + 3u) == 0) {
-                    if (words_[i].score + delta < 60000u) words_[i].score += delta;
-                    if (i > 0 && words_[i].score >= words_[i - 1].score) {
-                        LearnedWord cur = words_[i];
-                        size_t j = i;
-                        while (j > 0 && cur.score >= words_[j - 1].score) {
-                            words_[j] = words_[j - 1];
-                            --j;
-                        }
-                        words_[j] = cur;
-                    }
-                    return;
-                }
+                return;
             }
         }
         size_t pos = (count_ < kMaxWords) ? count_++ : (kMaxWords - 1u);
+        if (count_ == kMaxWords && delta < words_[pos].score) return;
         memcpy(words_[pos].word, w, len + 1u);
-        words_[pos].score = delta;
+        words_[pos].score = delta > 60000u ? 60000u : delta;
         while (pos > 0 && words_[pos].score >= words_[pos - 1].score) {
             LearnedWord tmp = words_[pos];
             words_[pos] = words_[pos - 1];
@@ -1106,6 +1158,9 @@ class ContextLearner {
         struct Cand { char w[8]; uint8_t hits; };
         Cand cands[32]{};
         size_t nCands = 0;
+
+        static constexpr char kStopSeq[] = "的是在了有和與及但而這那什怎麼為所以因為可以沒有";
+        static constexpr size_t kStopPairs = (sizeof(kStopSeq) - 1u) / 3u - 1u;
 
         const char *p = reply;
         const char *prevChar = nullptr;
@@ -1130,12 +1185,25 @@ class ContextLearner {
                 memcpy(bg, prevChar, 3);
                 memcpy(bg + 3, p, 3);
                 bg[6] = '\0';
-                /* Skip common function-word bigrams */
-                bool skip = (strstr("的是在了有和與及但而這那什怎麼為所以因為可以沒有", bg) != nullptr);
+                /* Skip common function-word bigrams (3-byte aligned, avoids strstr) */
+                uint32_t bgLead = 0;
+                memcpy(&bgLead, bg, 4);
+                bool skip = false;
+                for (size_t si = 0; si < kStopPairs; ++si) {
+                    const char *sp = kStopSeq + si * 3u;
+                    uint32_t sLead = 0;
+                    memcpy(&sLead, sp, 4);
+                    if (sLead == bgLead && sp[4] == bg[4] && sp[5] == bg[5]) {
+                        skip = true;
+                        break;
+                    }
+                }
                 if (!skip) {
                     bool found = false;
                     for (size_t i = 0; i < nCands; ++i) {
-                        if (strcmp(cands[i].w, bg) == 0) {
+                        uint32_t cwLead = 0;
+                        memcpy(&cwLead, cands[i].w, 4);
+                        if (cwLead == bgLead && cands[i].w[4] == bg[4] && cands[i].w[5] == bg[5]) {
                             if (cands[i].hits < 250) ++cands[i].hits;
                             found = true;
                             break;
@@ -1170,7 +1238,7 @@ class ContextLearner {
             if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
                 char tok[16]{};
                 size_t tl = 0;
-                while (p[tl] && tl < 14) {
+                while (tl < 14 && p[tl]) {
                     uint8_t ch = static_cast<uint8_t>(p[tl]);
                     if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
                         (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') {
@@ -1232,7 +1300,7 @@ class ContextLearner {
         if (!prefix || !prefix[0] || !outWords || maxOut == 0) return 0;
         char low[24];
         size_t pLen = 0;
-        while (prefix[pLen] && pLen + 1 < sizeof(low)) {
+        while (pLen + 1 < sizeof(low) && prefix[pLen]) {
             const char a = prefix[pLen];
             low[pLen] = (a >= 'A' && a <= 'Z') ? static_cast<char>(a + 32) : a;
             ++pLen;
@@ -1278,6 +1346,7 @@ class ContextLearner {
             return cnt;
         }
         const size_t lLen = strlen(leadChar);
+        if (lLen == 0u || lLen >= sizeof(LearnedWord::word)) return 0;
         for (size_t i = 0; i < count_ && cnt < maxOut; ++i) {
             const char *w = words_[i].word;
             if (w[0] == c0 && (lLen == 1u || memcmp(w + 1u, leadChar + 1u, lLen - 1u) == 0) && w[lLen] != '\0') {
@@ -1336,50 +1405,38 @@ class ContextLearner {
         return pos;
     }
 
-    size_t lookupCustomByKey(const char *preedit, const char **outWords, size_t maxOut, bool prefixMatch = false) const
-    {
-        if (!preedit || !preedit[0] || !outWords || maxOut == 0u) return 0u;
-        const size_t plen = strlen(preedit);
-        size_t outCnt = 0u;
-        for (size_t i = 0; i < count_ && outCnt < maxOut; ++i) {
-            if (!words_[i].key[0]) continue;
-            bool match = prefixMatch ? (strncmp(words_[i].key, preedit, plen) == 0)
-                                     : (strcmp(words_[i].key, preedit) == 0);
-            if (match) outWords[outCnt++] = words_[i].word;
-        }
-        return outCnt;
-    }
-
     void importCsv(const char *data)
     {
         count_ = 0;
         if (!data) return;
         const char *p = data;
         while (*p && count_ < kMaxWords) {
-            const char *nl = strchr(p, '\n');
-            size_t len = nl ? static_cast<size_t>(nl - p) : strlen(p);
+            /* Accept both canonical newline-separated "word\tscore\n" and legacy ";"-separated "word,score" */
+            const char *sep = p;
+            while (*sep && *sep != '\n' && *sep != ';') ++sep;
+            size_t len = static_cast<size_t>(sep - p);
             if (len > 0) {
-                char line[32] = {};
+                char line[64] = {};
                 size_t cp = (len < sizeof(line) - 1) ? len : (sizeof(line) - 1);
                 memcpy(line, p, cp);
-                char *tab = strchr(line, '\t');
-                if (tab) {
-                    *tab = '\0';
+                char *delim = strchr(line, '\t');
+                if (!delim) delim = strchr(line, ',');
+                if (delim) {
+                    *delim = '\0';
                     size_t wlen = strlen(line);
                     while (wlen > 0 && (line[wlen - 1] == '\r' || line[wlen - 1] == ' ')) {
                         line[--wlen] = '\0';
                     }
                     char *endp = nullptr;
-                    long rawSc = strtol(tab + 1, &endp, 10);
-                    if (wlen > 0 && wlen < sizeof(LearnedWord::word) && endp != (tab + 1) && rawSc > 0) {
-                        memcpy(words_[count_].word, line, wlen + 1);
-                        words_[count_].score = static_cast<uint16_t>(rawSc > 60000L ? 60000L : rawSc);
-                        ++count_;
+                    long rawSc = strtol(delim + 1, &endp, 10);
+                    bool scOk = (endp != (delim + 1)) && (*endp == '\0' || *endp == '\r') && rawSc > 0;
+                    if (wlen > 0 && wlen < sizeof(LearnedWord::word) && scOk && isValidUtf8(line, wlen)) {
+                        boostWord(line, static_cast<uint16_t>(rawSc > 60000L ? 60000L : rawSc));
                     }
                 }
             }
-            if (!nl) break;
-            p = nl + 1;
+            if (!*sep) break;
+            p = sep + 1;
         }
     }
 
@@ -1716,57 +1773,61 @@ struct Assoc2KeyIdx { uint64_t key; uint16_t idx; };
 static constexpr Assoc2KeyIdx kAssoc2Sorted[] = {
     {0xe4b88ae582b3ULL, 125u}, {0xe4b88be58d88ULL, 22u}, {0xe4b88be8bc89ULL, 124u},
     {0xe4b8bbe9a18cULL, 221u}, {0xe4baa4e4bb98ULL, 256u}, {0xe4baa4e68ea5ULL, 323u},
-    {0xe4baaee5baa6ULL, 391u}, {0xe4bb80e9babcULL, 9u}, {0xe4bb8ae5a4a9ULL, 1u},
-    {0xe4bc91e79ca0ULL, 367u}, {0xe4bcb0e69982ULL, 320u}, {0xe4bcb0e7ae97ULL, 275u},
-    {0xe4bd87e58897ULL, 352u}, {0xe4be86e6ba90ULL, 248u}, {0xe4be8be5a496ULL, 289u},
-    {0xe4be9de6939aULL, 247u}, {0xe4bf9de79599ULL, 150u}, {0xe4bfaee694b9ULL, 140u},
-    {0xe4bfaee6ada3ULL, 64u}, {0xe58187e8a8adULL, 246u}, {0xe5819ce6ada2ULL, 186u},
-    {0xe5819ce794a8ULL, 331u}, {0xe581b5e6b8acULL, 192u}, {0xe58299e4bbbdULL, 126u},
-    {0xe58299e68fb4ULL, 255u}, {0xe58299e8a8bbULL, 220u}, {0xe584aae58588ULL, 264u},
-    {0xe584aae58c96ULL, 51u}, {0xe584b2e5ad98ULL, 160u}, {0xe58585e99bbbULL, 394u},
-    {0xe586b7e5959fULL, 359u}, {0xe587bde5bc8fULL, 223u}, {0xe58886e4baabULL, 180u},
-    {0xe58886e5b7a5ULL, 263u}, {0xe58886e69e90ULL, 42u}, {0xe58886e78987ULL, 298u},
-    {0xe58886e7bea4ULL, 325u}, {0xe58886e9a19eULL, 119u}, {0xe58887e68f9bULL, 156u},
-    {0xe58897e9bb9eULL, 196u}, {0xe588aae999a4ULL, 138u}, {0xe588b7e696b0ULL, 164u},
-    {0xe58aa0e5af86ULL, 168u}, {0xe58cafe585a5ULL, 159u}, {0xe58cafe587baULL, 104u},
-    {0xe58cafe5a0b1ULL, 311u}, {0xe58cafe7b8bdULL, 195u}, {0xe58d88e9a490ULL, 32u},
-    {0xe58d94e4bd9cULL, 257u}, {0xe58db8e8bc89ULL, 335u}, {0xe58e9fe59ba0ULL, 57u},
-    {0xe58f83e695b8ULL, 218u}, {0xe58f8de69fa5ULL, 348u}, {0xe58f8de799bdULL, 374u},
-    {0xe58f96e6a8a3ULL, 363u}, {0xe58f96e6b688ULL, 143u}, {0xe58fafe4bba5ULL, 5u},
-    {0xe58fb0e58c97ULL, 11u}, {0xe59088e4bdb5ULL, 130u}, {0xe5908ce6ada5ULL, 102u},
-    {0xe5918ae8ada6ULL, 254u}, {0xe5958fe9a18cULL, 28u}, {0xe5959fe794a8ULL, 379u},
-    {0xe5969ae98692ULL, 368u}, {0xe59b9ee5a0b1ULL, 384u}, {0xe59b9ee6baafULL, 342u},
-    {0xe59b9ee6bbbeULL, 293u}, {0xe59b9ee8a686ULL, 123u}, {0xe59b9ee9a1a7ULL, 116u},
-    {0xe59b9ee9a58bULL, 213u}, {0xe59fb7e8a18cULL, 103u}, {0xe5a0b1e5918aULL, 282u},
-    {0xe5a29ee8a39cULL, 386u}, {0xe5a393e6b8acULL, 360u}, {0xe5a393e7b8aeULL, 166u},
-    {0xe5a4a7e7b6b1ULL, 59u}, {0xe5a4a9e6b0a3ULL, 13u}, {0xe5a597e4bbb6ULL, 225u},
-    {0xe5a597e794a8ULL, 142u}, {0xe5ad97e59e8bULL, 390u}, {0xe5ae89e68e92ULL, 27u},
-    {0xe5ae89e8a39dULL, 128u}, {0xe5ae8ce68890ULL, 183u}, {0xe5ae9ae7a8bfULL, 266u},
+    {0xe4baa4e9809aULL, 433u}, {0xe4baaee5baa6ULL, 391u}, {0xe4bb80e9babcULL, 9u},
+    {0xe4bb8ae5a4a9ULL, 1u}, {0xe4bc91e79ca0ULL, 367u}, {0xe4bcb0e69982ULL, 320u},
+    {0xe4bcb0e7ae97ULL, 275u}, {0xe4bd87e58897ULL, 352u}, {0xe4be86e6ba90ULL, 248u},
+    {0xe4be8be5a496ULL, 289u}, {0xe4be9de6939aULL, 247u}, {0xe4bf9de79599ULL, 150u},
+    {0xe4bfaee694b9ULL, 140u}, {0xe4bfaee6ada3ULL, 64u}, {0xe58187e8a8adULL, 246u},
+    {0xe5819ce6ada2ULL, 186u}, {0xe5819ce794a8ULL, 331u}, {0xe5819ce8bb8aULL, 434u},
+    {0xe581b5e6b8acULL, 192u}, {0xe58299e4bbbdULL, 126u}, {0xe58299e68fb4ULL, 255u},
+    {0xe58299e8a8bbULL, 220u}, {0xe584aae58588ULL, 264u}, {0xe584aae58c96ULL, 51u},
+    {0xe584b2e5ad98ULL, 160u}, {0xe58585e99bbbULL, 394u}, {0xe586b7e5959fULL, 359u},
+    {0xe587bde5bc8fULL, 223u}, {0xe58886e4baabULL, 180u}, {0xe58886e5b7a5ULL, 263u},
+    {0xe58886e69e90ULL, 42u}, {0xe58886e78987ULL, 298u}, {0xe58886e7bea4ULL, 325u},
+    {0xe58886e9a19eULL, 119u}, {0xe58887e68f9bULL, 156u}, {0xe58897e9bb9eULL, 196u},
+    {0xe588aae999a4ULL, 138u}, {0xe588b7e696b0ULL, 164u}, {0xe58aa0e5af86ULL, 168u},
+    {0xe58cafe585a5ULL, 159u}, {0xe58cafe587baULL, 104u}, {0xe58cafe5a0b1ULL, 311u},
+    {0xe58cafe7b8bdULL, 195u}, {0xe58d88e9a490ULL, 32u}, {0xe58d94e4bd9cULL, 257u},
+    {0xe58db8e8bc89ULL, 335u}, {0xe58e9fe59ba0ULL, 57u}, {0xe58f83e695b8ULL, 218u},
+    {0xe58f8de69fa5ULL, 348u}, {0xe58f8de799bdULL, 374u}, {0xe58f96e6a8a3ULL, 363u},
+    {0xe58f96e6b688ULL, 143u}, {0xe58fafe4bba5ULL, 5u}, {0xe58fb0e58c97ULL, 11u},
+    {0xe59088e4bdb5ULL, 130u}, {0xe5908ce6ada5ULL, 102u}, {0xe5918ae8ada6ULL, 254u},
+    {0xe5958fe9a18cULL, 28u}, {0xe5959fe794a8ULL, 379u}, {0xe5969ae98692ULL, 368u},
+    {0xe59b9ee5a0b1ULL, 384u}, {0xe59b9ee6baafULL, 342u}, {0xe59b9ee6bbbeULL, 293u},
+    {0xe59b9ee8a686ULL, 123u}, {0xe59b9ee9a1a7ULL, 116u}, {0xe59b9ee9a58bULL, 213u},
+    {0xe59fb7e8a18cULL, 103u}, {0xe5a0b1e5918aULL, 282u}, {0xe5a29ee8a39cULL, 386u},
+    {0xe5a393e6b8acULL, 360u}, {0xe5a393e7b8aeULL, 166u}, {0xe5a4a7e7b6b1ULL, 59u},
+    {0xe5a4a9e6b0a3ULL, 13u}, {0xe5a597e4bbb6ULL, 225u}, {0xe5a597e794a8ULL, 142u},
+    {0xe5ad97e59e8bULL, 390u}, {0xe5ae89e68e92ULL, 27u}, {0xe5ae89e8a39dULL, 128u},
+    {0xe5ae8ce68890ULL, 183u}, {0xe5ae9ae4bd8dULL, 431u}, {0xe5ae9ae7a8bfULL, 266u},
     {0xe5aeb9e98cafULL, 294u}, {0xe5afa6e4bd9cULL, 278u}, {0xe5afa9e6a0b8ULL, 243u},
     {0xe5afa9e8a696ULL, 99u}, {0xe5afa9e996b1ULL, 302u}, {0xe5afabe585a5ULL, 162u},
     {0xe5b081e5ad98ULL, 178u}, {0xe5b081e8a39dULL, 382u}, {0xe5b088e6a188ULL, 35u},
     {0xe5b08de6af94ULL, 93u}, {0xe5b08de785a7ULL, 80u}, {0xe5b08de9bd8aULL, 259u},
-    {0xe5b195e9968bULL, 351u}, {0xe5b7aee795b0ULL, 58u}, {0xe5b9abe68891ULL, 3u},
+    {0xe5b08ee888aaULL, 432u}, {0xe5b195e9968bULL, 351u}, {0xe5b7a1e6aaa2ULL, 430u},
+    {0xe5b7aee795b0ULL, 58u}, {0xe5b8b3e8999fULL, 404u}, {0xe5b9abe68891ULL, 3u},
     {0xe5bbb6e5be8cULL, 316u}, {0xe5bbb6e981b2ULL, 230u}, {0xe5bbbae8adb0ULL, 56u},
     {0xe5bc95e5b08eULL, 200u}, {0xe5bc95e794a8ULL, 249u}, {0xe5bd99e695b4ULL, 89u},
-    {0xe5bd99e7b8bdULL, 326u}, {0xe5be85e6a99fULL, 393u}, {0xe5bea9e58e9fULL, 209u},
-    {0xe5bfabe58f96ULL, 231u}, {0xe5bfabe785a7ULL, 399u}, {0xe5bfbde795a5ULL, 148u},
-    {0xe6808ee9babcULL, 8u}, {0xe6809de8b7afULL, 85u}, {0xe681a2e5bea9ULL, 151u},
-    {0xe68385e5a283ULL, 207u}, {0xe68691e8ad89ULL, 233u}, {0xe68890e69588ULL, 251u},
-    {0xe68890e69cacULL, 241u}, {0xe68891e8a681ULL, 6u}, {0xe688aae59c96ULL, 388u},
-    {0xe68993e58c85ULL, 105u}, {0xe68abde6a8a3ULL, 327u}, {0xe68abde6aaa2ULL, 345u},
-    {0xe68b86e58886ULL, 131u}, {0xe68b86e8a7a3ULL, 78u}, {0xe68c87e4bba4ULL, 217u},
-    {0xe68c87e6a899ULL, 250u}, {0xe68c87e6b4beULL, 322u}, {0xe68d95e78db2ULL, 341u},
-    {0xe68e88e6ac8aULL, 170u}, {0xe68e92e5ba8fULL, 121u}, {0xe68e92e69c9fULL, 321u},
-    {0xe68e92e69fa5ULL, 76u}, {0xe68e92e6b0a3ULL, 366u}, {0xe68e92e78988ULL, 202u},
-    {0xe68e92e98cafULL, 300u}, {0xe68e92e99a8aULL, 353u}, {0xe68e9be8b5b7ULL, 380u},
-    {0xe68e9be8bc89ULL, 334u}, {0xe68ea5e694b6ULL, 189u}, {0xe68ea8e5b08eULL, 81u},
-    {0xe68ea8e692adULL, 337u}, {0xe68ea8e6bc94ULL, 274u}, {0xe68ea8e896a6ULL, 109u},
-    {0xe68ea8e8ab96ULL, 201u}, {0xe68f90e5898dULL, 317u}, {0xe68f90e58f96ULL, 198u},
-    {0xe68f90e5958fULL, 305u}, {0xe68f90e7a4baULL, 111u}, {0xe68f90e98692ULL, 14u},
+    {0xe5bd99e7b8bdULL, 326u}, {0xe5be85e6a99fULL, 393u}, {0xe5be85e8bea6ULL, 407u},
+    {0xe5bea9e58e9fULL, 209u}, {0xe5bfabe58f96ULL, 231u}, {0xe5bfabe785a7ULL, 399u},
+    {0xe5bfbde795a5ULL, 148u}, {0xe6808ee9babcULL, 8u}, {0xe6809de8b7afULL, 85u},
+    {0xe681a2e5bea9ULL, 151u}, {0xe68385e5a283ULL, 207u}, {0xe6849fe6b8acULL, 428u},
+    {0xe68691e8ad89ULL, 233u}, {0xe68890e69588ULL, 251u}, {0xe68890e69cacULL, 241u},
+    {0xe68891e8a681ULL, 6u}, {0xe688aae59c96ULL, 388u}, {0xe68993e58c85ULL, 105u},
+    {0xe68abde6a8a3ULL, 327u}, {0xe68abde6aaa2ULL, 345u}, {0xe68b86e58886ULL, 131u},
+    {0xe68b86e8a7a3ULL, 78u}, {0xe68c87e4bba4ULL, 217u}, {0xe68c87e6a899ULL, 250u},
+    {0xe68c87e6b4beULL, 322u}, {0xe68d95e78db2ULL, 341u}, {0xe68e88e6ac8aULL, 170u},
+    {0xe68e92e5ba8fULL, 121u}, {0xe68e92e69c9fULL, 321u}, {0xe68e92e69fa5ULL, 76u},
+    {0xe68e92e6b0a3ULL, 366u}, {0xe68e92e78988ULL, 202u}, {0xe68e92e98cafULL, 300u},
+    {0xe68e92e99a8aULL, 353u}, {0xe68e9be8b5b7ULL, 380u}, {0xe68e9be8bc89ULL, 334u},
+    {0xe68ea5e694b6ULL, 189u}, {0xe68ea8e5b08eULL, 81u}, {0xe68ea8e692adULL, 337u},
+    {0xe68ea8e6bc94ULL, 274u}, {0xe68ea8e896a6ULL, 109u}, {0xe68ea8e8ab96ULL, 201u},
+    {0xe68f90e5898dULL, 317u}, {0xe68f90e58f96ULL, 198u}, {0xe68f90e5958fULL, 305u},
+    {0xe68f90e7a4baULL, 111u}, {0xe68f90e98692ULL, 14u}, {0xe68f92e5baa7ULL, 425u},
     {0xe6909ce5b08bULL, 100u}, {0xe69198e8a681ULL, 40u}, {0xe691bae7968aULL, 350u},
-    {0xe692a4e98ab7ULL, 208u}, {0xe692b0e5afabULL, 96u}, {0xe693b4e58585ULL, 385u},
-    {0xe693b4e5afabULL, 66u}, {0xe694b6e5b0beULL, 329u}, {0xe694b6e69682ULL, 260u},
+    {0xe692a4e98ab7ULL, 208u}, {0xe692ade694beULL, 414u}, {0xe692b0e5afabULL, 96u},
+    {0xe693b4e58585ULL, 385u}, {0xe693b4e5afabULL, 66u}, {0xe6949de5bdb1ULL, 426u},
+    {0xe694b6e5b0beULL, 329u}, {0xe694b6e69682ULL, 260u}, {0xe694b6e8978fULL, 410u},
     {0xe694b9e5afabULL, 41u}, {0xe69588e883bdULL, 229u}, {0xe695b4e59088ULL, 108u},
     {0xe695b4e79086ULL, 15u}, {0xe69687e4bbb6ULL, 281u}, {0xe696b0e58c97ULL, 12u},
     {0xe696b0e5a29eULL, 139u}, {0xe696b0e8819eULL, 17u}, {0xe696b7e7b79aULL, 357u},
@@ -1774,87 +1835,99 @@ static constexpr Assoc2KeyIdx kAssoc2Sorted[] = {
     {0xe697a9e4b88aULL, 20u}, {0xe6988ee5a4a9ULL, 0u}, {0xe698a8e5a4a9ULL, 2u},
     {0xe69982e7a88bULL, 239u}, {0xe69982e99693ULL, 19u}, {0xe6999ae4b88aULL, 21u},
     {0xe6999ae9a490ULL, 33u}, {0xe69aabe5819cULL, 144u}, {0xe69bb4e696b0ULL, 38u},
-    {0xe69bbfe68f9bULL, 141u}, {0xe69c83e8adb0ULL, 25u}, {0xe69dbfe6a98bULL, 30u},
-    {0xe69eb6e6a78bULL, 215u}, {0xe69fa5e6a0b8ULL, 318u}, {0xe69fa5e8a9a2ULL, 101u},
-    {0xe6a0a1e5b08dULL, 97u}, {0xe6a0a1e69982ULL, 365u}, {0xe6a0a1e6ba96ULL, 340u},
-    {0xe6a0a1e7a8bfULL, 304u}, {0xe6a0a1e9a997ULL, 134u}, {0xe6a0b8e58786ULL, 338u},
-    {0xe6a0b8e5b08dULL, 135u}, {0xe6a0bce5bc8fULL, 73u}, {0xe6a29de4bbb6ULL, 287u},
-    {0xe6a29de58897ULL, 45u}, {0xe6a2b3e79086ULL, 312u}, {0xe6a899e8a898ULL, 182u},
-    {0xe6a899e8a8bbULL, 273u}, {0xe6a899e9a18cULL, 216u}, {0xe6a8a1e693acULL, 92u},
-    {0xe6a8a1e7b584ULL, 224u}, {0xe6aaa2e69fa5ULL, 43u}, {0xe6aaa2e6a0b8ULL, 242u},
-    {0xe6aaa2e7b4a2ULL, 271u}, {0xe6aaa2e8a696ULL, 309u}, {0xe6aaa2e8a88eULL, 276u},
-    {0xe6ac84e4bd8dULL, 222u}, {0xe6ac8ae8a1a1ULL, 269u}, {0xe6ac8ae99990ULL, 232u},
-    {0xe6ada5e9a99fULL, 49u}, {0xe6adb8e6aa94ULL, 272u}, {0xe6adb8e7b48dULL, 90u},
+    {0xe69bb8e69eb6ULL, 416u}, {0xe69bb8e7b1a4ULL, 409u}, {0xe69bbfe68f9bULL, 141u},
+    {0xe69c83e8adb0ULL, 25u}, {0xe69dbfe6a98bULL, 30u}, {0xe69eb6e6a78bULL, 215u},
+    {0xe69fa5e6a0b8ULL, 318u}, {0xe69fa5e8a9a2ULL, 101u}, {0xe6a0a1e5b08dULL, 97u},
+    {0xe6a0a1e69982ULL, 365u}, {0xe6a0a1e6ba96ULL, 340u}, {0xe6a0a1e7a8bfULL, 304u},
+    {0xe6a0a1e9a997ULL, 134u}, {0xe6a0b8e58786ULL, 338u}, {0xe6a0b8e5b08dULL, 135u},
+    {0xe6a0bce5bc8fULL, 73u}, {0xe6a29de4bbb6ULL, 287u}, {0xe6a29de58897ULL, 45u},
+    {0xe6a2b3e79086ULL, 312u}, {0xe6a899e8a898ULL, 182u}, {0xe6a899e8a8bbULL, 273u},
+    {0xe6a899e9a18cULL, 216u}, {0xe6a8a1e693acULL, 92u}, {0xe6a8a1e7b584ULL, 224u},
+    {0xe6aaa2e69fa5ULL, 43u}, {0xe6aaa2e6a0b8ULL, 242u}, {0xe6aaa2e7b4a2ULL, 271u},
+    {0xe6aaa2e8a696ULL, 309u}, {0xe6aaa2e8a88eULL, 276u}, {0xe6ac84e4bd8dULL, 222u},
+    {0xe6ac8ae8a1a1ULL, 269u}, {0xe6ac8ae99990ULL, 232u}, {0xe6ada5e9a99fULL, 49u},
+    {0xe6adb7e58fb2ULL, 411u}, {0xe6adb8e6aa94ULL, 272u}, {0xe6adb8e7b48dULL, 90u},
     {0xe6af94e5b08dULL, 314u}, {0xe6af94e8bc83ULL, 44u}, {0xe6b1bae7ad96ULL, 270u},
     {0xe6b581e7a88bULL, 236u}, {0xe6b688e99ab1ULL, 373u}, {0xe6b885e596aeULL, 55u},
     {0xe6b885e79086ULL, 165u}, {0xe6b885e7a9baULL, 153u}, {0xe6b8ace8a9a6ULL, 70u},
-    {0xe6ba96e58299ULL, 39u}, {0xe6bc94e7b9b9ULL, 328u}, {0xe6bda4e7a8bfULL, 303u},
-    {0xe6bda4e9a3beULL, 61u}, {0xe6bfbee6b3a2ULL, 364u}, {0xe78694e696b7ULL, 354u},
-    {0xe786b1e69bb4ULL, 358u}, {0xe78792e98c84ULL, 361u}, {0xe78988e69cacULL, 226u},
+    {0xe6ba96e58299ULL, 39u}, {0xe6baabe5baa6ULL, 420u}, {0xe6bc94e7b9b9ULL, 328u},
+    {0xe6bda4e7a8bfULL, 303u}, {0xe6bda4e9a3beULL, 61u}, {0xe6bf95e5baa6ULL, 421u},
+    {0xe6bfbee6b3a2ULL, 364u}, {0xe78694e696b7ULL, 354u}, {0xe786b1e69bb4ULL, 358u},
+    {0xe78788e58589ULL, 418u}, {0xe78792e98c84ULL, 361u}, {0xe78988e69cacULL, 226u},
     {0xe78fbee59ca8ULL, 7u}, {0xe792b0e5a283ULL, 235u}, {0xe7949fe68890ULL, 112u},
     {0xe795a5e9818eULL, 149u}, {0xe795b0e5b8b8ULL, 253u}, {0xe799bbe585a5ULL, 172u},
     {0xe799bbe587baULL, 171u}, {0xe799bce5b883ULL, 279u}, {0xe799bce695a3ULL, 324u},
-    {0xe799bce98081ULL, 188u}, {0xe79ba3e68ea7ULL, 193u}, {0xe79ba4e9bb9eULL, 261u},
-    {0xe79bb8e5aeb9ULL, 290u}, {0xe79c81e99bbbULL, 369u}, {0xe7a2bae8aa8dULL, 26u},
-    {0xe7a4bae7af84ULL, 199u}, {0xe7a7bbe999a4ULL, 129u}, {0xe7a8bde6a0b8ULL, 383u},
-    {0xe7ad94e8a686ULL, 307u}, {0xe7ad96e795a5ULL, 204u}, {0xe7af84e4be8bULL, 50u},
-    {0xe7af84e69cacULL, 284u}, {0xe7afa9e981b8ULL, 120u}, {0xe7b0a1e58c96ULL, 67u},
-    {0xe7b0a1e5a0b1ULL, 283u}, {0xe7b0a1e79fadULL, 62u}, {0xe7b0bde6a0b8ULL, 333u},
-    {0xe7b2bee78589ULL, 265u}, {0xe7b2bee7b0a1ULL, 94u}, {0xe7b3bbe7b5b1ULL, 34u},
-    {0xe7b480e98c84ULL, 219u}, {0xe7b4a2e5bc95ULL, 299u}, {0xe7b4b0e7af80ULL, 87u},
-    {0xe7b590e69d9fULL, 185u}, {0xe7b590e6a78bULL, 75u}, {0xe7b590e8ab96ULL, 54u},
-    {0xe7b5b1e8a888ULL, 117u}, {0xe7b681e5ae9aULL, 174u}, {0xe7b6b2e8b7afULL, 37u},
-    {0xe7b7a8e7a2bcULL, 346u}, {0xe7b7a8e8adafULL, 113u}, {0xe7b8aee5afabULL, 210u},
-    {0xe7b8aee79fadULL, 132u}, {0xe7b8bde7b590ULL, 47u}, {0xe7b9bce7ba8cULL, 48u},
-    {0xe7ba8ce888aaULL, 396u}, {0xe7ba8ce8b791ULL, 381u}, {0xe7bcbae58fa3ULL, 262u},
-    {0xe7bdaee4b8adULL, 375u}, {0xe7bdaee9a082ULL, 179u}, {0xe7bfbbe8adafULL, 16u},
-    {0xe8819ae784a6ULL, 313u}, {0xe8838ce58589ULL, 392u}, {0xe885b3e69cacULL, 285u},
-    {0xe887aae58b95ULL, 147u}, {0xe88889e4be8bULL, 91u}, {0xe88889e8ad89ULL, 308u},
-    {0xe88d89e7a8bfULL, 60u}, {0xe89083e58f96ULL, 197u}, {0xe8a1a8e6a0bcULL, 74u},
+    {0xe799bce7a5a8ULL, 435u}, {0xe799bce98081ULL, 188u}, {0xe79ba3e68ea7ULL, 193u},
+    {0xe79ba4e9bb9eULL, 261u}, {0xe79bb8e5aeb9ULL, 290u}, {0xe79c81e99bbbULL, 369u},
+    {0xe7a2bae8aa8dULL, 26u}, {0xe7a4bae7af84ULL, 199u}, {0xe7a7bbe999a4ULL, 129u},
+    {0xe7a8bde6a0b8ULL, 383u}, {0xe7a9bae8aabfULL, 422u}, {0xe7aa97e7b0beULL, 424u},
+    {0xe7aba0e7af80ULL, 417u}, {0xe7ad86e8a898ULL, 408u}, {0xe7ad94e8a686ULL, 307u},
+    {0xe7ad96e795a5ULL, 204u}, {0xe7af84e4be8bULL, 50u}, {0xe7af84e69cacULL, 284u},
+    {0xe7afa9e981b8ULL, 120u}, {0xe7b0a1e58c96ULL, 67u}, {0xe7b0a1e5a0b1ULL, 283u},
+    {0xe7b0a1e79fadULL, 62u}, {0xe7b0bde6a0b8ULL, 333u}, {0xe7b2bee78589ULL, 265u},
+    {0xe7b2bee7b0a1ULL, 94u}, {0xe7b3bbe7b5b1ULL, 34u}, {0xe7b480e98c84ULL, 219u},
+    {0xe7b4a2e5bc95ULL, 299u}, {0xe7b4b0e7af80ULL, 87u}, {0xe7b590e69d9fULL, 185u},
+    {0xe7b590e6a78bULL, 75u}, {0xe7b590e8ab96ULL, 54u}, {0xe7b5b1e8a888ULL, 117u},
+    {0xe7b681e5ae9aULL, 174u}, {0xe7b6b2e8b7afULL, 37u}, {0xe7b7a8e7a2bcULL, 346u},
+    {0xe7b7a8e8adafULL, 113u}, {0xe7b8aee5afabULL, 210u}, {0xe7b8aee79fadULL, 132u},
+    {0xe7b8bde7b590ULL, 47u}, {0xe7b9bce7ba8cULL, 48u}, {0xe7ba8ce888aaULL, 396u},
+    {0xe7ba8ce8b791ULL, 381u}, {0xe7bcbae58fa3ULL, 262u}, {0xe7bdaee4b8adULL, 375u},
+    {0xe7bdaee9a082ULL, 179u}, {0xe7bfbbe8adafULL, 16u}, {0xe8819ae784a6ULL, 313u},
+    {0xe8838ce58589ULL, 392u}, {0xe885b3e69cacULL, 285u}, {0xe887aae58b95ULL, 147u},
+    {0xe88889e4be8bULL, 91u}, {0xe88889e8ad89ULL, 308u}, {0xe88d89e7a8bfULL, 60u},
+    {0xe89083e58f96ULL, 197u}, {0xe8978de78999ULL, 402u}, {0xe8a1a8e6a0bcULL, 74u},
     {0xe8a39ce4b881ULL, 228u}, {0xe8a39ce58585ULL, 79u}, {0xe8a39ce9bd8aULL, 68u},
     {0xe8a487e69fa5ULL, 258u}, {0xe8a487e6a0b8ULL, 344u}, {0xe8a487e8a3bdULL, 136u},
     {0xe8a686e5afabULL, 330u}, {0xe8a686e6a0b8ULL, 310u}, {0xe8a68fe58a83ULL, 88u},
     {0xe8a68fe6a0bcULL, 244u}, {0xe8a7a3e5a393ULL, 167u}, {0xe8a7a3e5af86ULL, 169u},
     {0xe8a7a3e69e90ULL, 280u}, {0xe8a7a3e7a2bcULL, 347u}, {0xe8a7a3e9878bULL, 46u},
     {0xe8a7a3e98e96ULL, 378u}, {0xe8a7a3e999a4ULL, 175u}, {0xe8a7b8e68ea7ULL, 398u},
-    {0xe8a882e996b1ULL, 176u}, {0xe8a888e7ae97ULL, 107u}, {0xe8a898e98c84ULL, 122u},
-    {0xe8a8ade5ae9aULL, 18u}, {0xe8a8bae696b7ULL, 98u}, {0xe8a8bbe5868aULL, 173u},
-    {0xe8a8bbe8a7a3ULL, 69u}, {0xe8a995e4bcb0ULL, 77u}, {0xe8a995e58886ULL, 214u},
-    {0xe8a9b3e7b4b0ULL, 63u}, {0xe8aa9ee6b0a3ULL, 52u}, {0xe8aa9ee6b395ULL, 286u},
-    {0xe8aa9ee99fb3ULL, 389u}, {0xe8aaaae6988eULL, 110u}, {0xe8aabfe695b4ULL, 133u},
-    {0xe8aabfe6a0a1ULL, 277u}, {0xe8ab8be5958fULL, 4u}, {0xe8ac9de8ac9dULL, 10u},
-    {0xe8ad98e588a5ULL, 191u}, {0xe8ae80e58f96ULL, 161u}, {0xe8b2bce4b88aULL, 137u},
+    {0xe8a882e996b1ULL, 176u}, {0xe8a888e69982ULL, 406u}, {0xe8a888e7ae97ULL, 107u},
+    {0xe8a88ae8999fULL, 403u}, {0xe8a898e98c84ULL, 122u}, {0xe8a8ade5ae9aULL, 18u},
+    {0xe8a8bae696b7ULL, 98u}, {0xe8a8bbe5868aULL, 173u}, {0xe8a8bbe8a7a3ULL, 69u},
+    {0xe8a995e4bcb0ULL, 77u}, {0xe8a995e58886ULL, 214u}, {0xe8a9b3e7b4b0ULL, 63u},
+    {0xe8aa9ee6b0a3ULL, 52u}, {0xe8aa9ee6b395ULL, 286u}, {0xe8aa9ee99fb3ULL, 389u},
+    {0xe8aaaae6988eULL, 110u}, {0xe8aabfe695b4ULL, 133u}, {0xe8aabfe6a0a1ULL, 277u},
+    {0xe8ab8be5958fULL, 4u}, {0xe8ac9de8ac9dULL, 10u}, {0xe8ad98e588a5ULL, 191u},
+    {0xe8ada6e5a0b1ULL, 429u}, {0xe8ae80e58f96ULL, 161u}, {0xe8b2bce4b88aULL, 137u},
     {0xe8b685e69982ULL, 295u}, {0xe8b685e9a0bbULL, 370u}, {0xe8b6a8e58ba2ULL, 252u},
     {0xe8b7b3e8bd89ULL, 349u}, {0xe8b7b3e9818eULL, 376u}, {0xe8bc89e585a5ULL, 163u},
     {0xe8bcaae8a9a2ULL, 336u}, {0xe8bcb8e587baULL, 72u}, {0xe8bd89e68f9bULL, 95u},
     {0xe8bd89e799bcULL, 181u}, {0xe8bd89e8adafULL, 190u}, {0xe8bfbde5958fULL, 306u},
     {0xe8bfbde8b9a4ULL, 118u}, {0xe98080e8a882ULL, 177u}, {0xe98099e5808bULL, 29u},
-    {0xe9809ae79fa5ULL, 194u}, {0xe980a3e68ea5ULL, 157u}, {0xe980b1e69cabULL, 31u},
-    {0xe980b2e5baa6ULL, 238u}, {0xe980bee69982ULL, 356u}, {0xe9818ee6bfbeULL, 267u},
-    {0xe981b7e7a7bbULL, 291u}, {0xe981b8e9a085ULL, 205u}, {0xe98284e58e9fULL, 127u},
-    {0xe9828ae7958cULL, 288u}, {0xe9828fe8bcafULL, 86u}, {0xe983a8e7bdb2ULL, 114u},
-    {0xe9878de5959fULL, 145u}, {0xe9878de5bbbaULL, 387u}, {0xe9878de696b0ULL, 146u},
-    {0xe9878de6a78bULL, 65u}, {0xe9878de7bdaeULL, 152u}, {0xe9878de8a8adULL, 332u},
-    {0xe9878de8a9a6ULL, 187u}, {0xe9878de980a3ULL, 355u}, {0xe9878de9bb9eULL, 53u},
-    {0xe9878fe6b8acULL, 362u}, {0xe98790e6b885ULL, 268u}, {0xe98791e991b0ULL, 234u},
-    {0xe98e96e5ae9aULL, 377u}, {0xe995b7e5baa6ULL, 212u}, {0xe9968be5959fULL, 154u},
-    {0xe9968be5a78bULL, 184u}, {0xe9979ce99689ULL, 155u}, {0xe998b2e68a96ULL, 372u},
+    {0xe9809ae79fa5ULL, 194u}, {0xe980a3e68ea5ULL, 157u}, {0xe980a3e7b79aULL, 400u},
+    {0xe980b1e69cabULL, 31u}, {0xe980b2e5baa6ULL, 238u}, {0xe980bee69982ULL, 356u},
+    {0xe9818ee6bfbeULL, 267u}, {0xe981b7e7a7bbULL, 291u}, {0xe981b8e9a085ULL, 205u},
+    {0xe98284e58e9fULL, 127u}, {0xe9828ae7958cULL, 288u}, {0xe9828fe8bcafULL, 86u},
+    {0xe983a8e7bdb2ULL, 114u}, {0xe9858de5b08dULL, 401u}, {0xe9878de5959fULL, 145u},
+    {0xe9878de5bbbaULL, 387u}, {0xe9878de696b0ULL, 146u}, {0xe9878de6a78bULL, 65u},
+    {0xe9878de7bdaeULL, 152u}, {0xe9878de8a8adULL, 332u}, {0xe9878de8a9a6ULL, 187u},
+    {0xe9878de980a3ULL, 355u}, {0xe9878de9bb9eULL, 53u}, {0xe9878fe6b8acULL, 362u},
+    {0xe98790e6b885ULL, 268u}, {0xe98791e991b0ULL, 234u}, {0xe98c84e5bdb1ULL, 427u},
+    {0xe98e96e5ae9aULL, 377u}, {0xe995b7e5baa6ULL, 212u}, {0xe99680e98e96ULL, 423u},
+    {0xe9968be5959fULL, 154u}, {0xe9968be5a78bULL, 184u}, {0xe9968be9979cULL, 419u},
+    {0xe996b1e8ae80ULL, 415u}, {0xe9979ce99689ULL, 155u}, {0xe998b2e68a96ULL, 372u},
     {0xe99984e8a8bbULL, 203u}, {0xe9998de7b49aULL, 292u}, {0xe9998de8bc89ULL, 297u},
     {0xe9998de9a0bbULL, 371u}, {0xe99990e588b6ULL, 206u}, {0xe99990e6b581ULL, 296u},
     {0xe999a4e98cafULL, 115u}, {0xe99a8ee6aeb5ULL, 237u}, {0xe99a94e99ba2ULL, 343u},
     {0xe99bbbe6b1a0ULL, 36u}, {0xe99bbbe9878fULL, 395u}, {0xe99c80e6b182ULL, 84u},
-    {0xe99c80e8a681ULL, 23u}, {0xe99f8ce9ab94ULL, 397u}, {0xe9a090e4bcb0ULL, 319u},
-    {0xe9a090e6b8acULL, 106u}, {0xe9a090e7ae97ULL, 240u}, {0xe9a090e7b484ULL, 315u},
-    {0xe9a2a8e6a0bcULL, 211u}, {0xe9a2a8e99aaaULL, 82u}, {0xe9a781e59b9eULL, 339u},
-    {0xe9a997e694b6ULL, 245u}, {0xe9a997e7ae97ULL, 301u}, {0xe9a997e8ad89ULL, 71u},
+    {0xe99c80e8a681ULL, 23u}, {0xe99d9ce99fb3ULL, 413u}, {0xe99f8ce9ab94ULL, 397u},
+    {0xe99fb3e9878fULL, 412u}, {0xe9a090e4bcb0ULL, 319u}, {0xe9a090e6b8acULL, 106u},
+    {0xe9a090e7ae97ULL, 240u}, {0xe9a090e7b484ULL, 315u}, {0xe9a2a8e6a0bcULL, 211u},
+    {0xe9a2a8e99aaaULL, 82u}, {0xe9a781e59b9eULL, 339u}, {0xe9a997e694b6ULL, 245u},
+    {0xe9a997e7ae97ULL, 301u}, {0xe9a997e8ad89ULL, 71u}, {0xe9aca7e99098ULL, 405u},
     {0xe9babbe785a9ULL, 24u},
 };
 
 inline size_t lookupAssocContext(const char *fullText, const char **outWords, size_t maxOut,
                                  const SdPhraseStore *sd = nullptr,
-                                 const ContextLearner *ctx = nullptr) {
+                                 const ContextLearner *ctx = nullptr,
+                                 char (*scratch)[24] = nullptr,
+                                 size_t scratchCap = 0) {
     if (!fullText || !*fullText || !outWords || maxOut == 0) return 0;
     static char s_buf[8][24];
+    char (*ring)[24] = (scratch && scratchCap > 0) ? scratch : s_buf;
+    const size_t ringCap = (scratch && scratchCap > 0) ? scratchCap : 8u;
     size_t cnt = 0;
 
     char tail2[16] = {};
@@ -1901,12 +1974,12 @@ inline size_t lookupAssocContext(const char *fullText, const char **outWords, si
                 const char *p = kAssoc2Table[kAssoc2Sorted[mid].idx].followers;
                 const size_t baseCnt = cnt; /* kAssoc2Table followers are curated unique; dedup only vs ctx/sd */
                 size_t ringIdx = 0;
-                while (*p && cnt < maxOut && ringIdx < 8) {
+                while (*p && cnt < maxOut && ringIdx < ringCap) {
                     while (*p == ' ') ++p;
                     if (!*p) break;
-                    char *dst = s_buf[ringIdx];
+                    char *dst = ring[ringIdx];
                     size_t len = 0;
-                    while (*p && *p != ' ' && len + 1 < sizeof(s_buf[0])) {
+                    while (*p && *p != ' ' && len + 1 < 24u) {
                         dst[len++] = *p++;
                     }
                     while (*p && *p != ' ') ++p;

@@ -740,8 +740,9 @@ int wifi_mgr_scan(wifi_scan_entry_t *out, int max_entries, uint8_t channel,
     if ((err != ESP_OK || (probe_total == 0 && channel == 0 && !target_ssid)) &&
         !atomic_load_explicit(&s_connect_pending, memory_order_acquire)) {
         vTaskDelay(pdMS_TO_TICKS(150));
-        sc.scan_time.active.min = 40;
-        sc.scan_time.active.max = 120;
+        /* Keep default active scan time (0/0) for BLE coexistence stability (P2-8). */
+        sc.scan_time.active.min = 0;
+        sc.scan_time.active.max = 0;
         err = esp_wifi_scan_start(&sc, true);
     }
     atomic_store(&s_scanning, false);
@@ -800,8 +801,7 @@ int wifi_mgr_scan(wifi_scan_entry_t *out, int max_entries, uint8_t channel,
         } else {
             if (n >= max_entries) continue;
             found = n++;
-            strncpy(out[found].ssid, ssid, sizeof(out[found].ssid) - 1);
-            out[found].ssid[sizeof(out[found].ssid) - 1] = '\0';
+            strlcpy(out[found].ssid, ssid, sizeof(out[found].ssid));
             out[found].rssi = recs[i].rssi;
             out[found].auth_mode = (uint8_t)recs[i].authmode;
         }

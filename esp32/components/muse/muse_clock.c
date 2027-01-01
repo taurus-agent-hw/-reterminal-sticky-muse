@@ -110,7 +110,9 @@ void muse_clock_set(int64_t unix_ms, bool has_offset, int16_t offset_min, bool h
     }
     settimeofday(&tv, NULL);
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
-    sticky_rtc_write_utc(tv.tv_sec);
+    if (!sticky_rtc_write_utc(tv.tv_sec)) {
+        ESP_LOGW(TAG, "sticky_rtc_write_utc failed");
+    }
 #endif
     portENTER_CRITICAL(&s_mux);
     if (has_offset) {
@@ -157,9 +159,14 @@ void muse_clock_get(int64_t *unix_ms, int16_t *offset_min, uint8_t *flags)
     load();
     struct timeval tv;
     gettimeofday(&tv, NULL);
-    *unix_ms = s_synced == SYNCED_MAGIC ? (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000 : INT64_MIN;
-    *offset_min = s_offset;
-    *flags = s_flags;
+    portENTER_CRITICAL(&s_mux);
+    bool synced = (s_synced == SYNCED_MAGIC);
+    int16_t off = s_offset;
+    uint8_t fl = s_flags;
+    portEXIT_CRITICAL(&s_mux);
+    if (unix_ms) *unix_ms = synced ? (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000 : INT64_MIN;
+    if (offset_min) *offset_min = off;
+    if (flags) *flags = fl;
 }
 
 bool muse_clock_local(struct tm *out)
@@ -209,7 +216,9 @@ static void sntp_rtc_write_task(void *arg)
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
     time_t now = time(NULL);
     if (now >= 1704067200LL) {
-        sticky_rtc_write_utc(now);
+        if (!sticky_rtc_write_utc(now)) {
+            ESP_LOGW(TAG, "SNTP sticky_rtc_write_utc failed");
+        }
     }
 #endif
     vTaskDelete(NULL);

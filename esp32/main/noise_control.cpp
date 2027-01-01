@@ -1925,7 +1925,7 @@ static cJSON *integer_param(void) {
 #if CONFIG_HOMEHUB_DISPLAY_COMMANDS && !CONFIG_MUSE_SESSION_IMAGE
 // The optional `row` of display.draw_url and display.draw_file (neither is
 // registered beside display.show_image).
-static cJSON *row_params(void) {
+[[maybe_unused]] static cJSON *row_params(void) {
     cJSON *optional = cJSON_CreateObject();
     cJSON *top_param = cJSON_CreateObject();
     cJSON_AddStringToObject(top_param, "type", "integer");
@@ -2086,11 +2086,13 @@ static char *build_register_json(void) {
         // The agent prepares images from this, so it states the bit depth
         // and, for e-paper, the exact inks.
         int bits = led_status_display_bits();
-        char desc[1536];
+        constexpr size_t kDescCap = 1536;
+        char *desc = static_cast<char *>(calloc(1, kDescCap));
+        if (desc) {
         const char *restore;    // display.show_animation's description
 #if CONFIG_HOMEHUB_LED_MATRIX
         restore = "Clear the image and bring back the status picture.";
-        snprintf(desc, sizeof(desc),
+        snprintf(desc, kDescCap,
                  "Download an image and draw it on the %dx%d LED matrix, "
                  "1 bit per pixel: each pixel is lit or dark. Takes a baseline "
                  "(not progressive) JPEG, shrunk 1/2, 1/4 or 1/8 on the device "
@@ -2115,7 +2117,7 @@ static char *build_register_json(void) {
 #else
         bool inks4 = false;
 #endif
-        snprintf(desc, sizeof(desc),
+        snprintf(desc, kDescCap,
                  "Download an image and draw it on the %dx%d %s. Takes a "
                  "baseline "
                  "(not progressive) JPEG, shrunk 1/2, 1/4 or 1/8 on the "
@@ -2209,8 +2211,10 @@ static char *build_register_json(void) {
         // display.draw_url isn't offered here, so this one says it all
         // (desc's room, not another buffer: this runs on the session task).
         size_t used = strlen(desc);
-        snprintf(desc + used, sizeof(desc) - used, " Takes a path on this VM: the device "
-                 "reads the file over its connection to the VM.");
+        if (used < kDescCap) {
+            snprintf(desc + used, kDescCap - used, " Takes a path on this VM: the device "
+                     "reads the file over its connection to the VM.");
+        }
         add_command(commands, "display.draw_file", desc, path_required, row_params());
 #else
         add_command(commands, "display.draw_file",
@@ -2249,7 +2253,7 @@ static char *build_register_json(void) {
         // A use case taught to Muse by this description alone (session_image.h):
         // what the command is for, what the screen takes, and how to get there.
         // In desc's room again (add_command copied the last one).
-        snprintf(desc, sizeof(desc),
+        snprintf(desc, kDescCap,
                  "Show a picture on this gadget's screen for duration_ms, then go "
                  "back to what it was showing. This is how to show any picture "
                  "here, including one you make for the user: make or find it "
@@ -2279,6 +2283,10 @@ static char *build_register_json(void) {
         cJSON_AddNumberToObject(cJSON_GetObjectItem(commands, "display.show_image"),
                                 "timeout_ms", SIMG_COMMAND_TIMEOUT_MS);
 #endif
+            free(desc);
+        } else {
+            ESP_LOGW(TAG, "no memory for display command description (%u B)", (unsigned)kDescCap);
+        }
     }
 #endif
 
@@ -2397,7 +2405,7 @@ static char *build_register_json(void) {
         cJSON_AddItemToObject(dt_opt, "priority", p_type("string", nullptr));
         cJSON_AddItemToObject(dt_opt, "id", p_type("string", nullptr));
         cJSON_AddItemToObject(dt_opt, "ts", p_type("integer", nullptr));
-        reg("display.text", "Show UTF-8 CJK text<=2KB, save history. layout=message|card|big, priority=normal|urgent", dt_req, dt_opt, 15000);
+        reg("display.text", "Show UTF-8 CJK/basic MD text<=2KB, save history. layout=message|card|big, priority=normal|urgent", dt_req, dt_opt, 15000);
 
         cJSON *hop_req = cJSON_CreateObject();
         cJSON_AddItemToObject(hop_req, "action", p_type("string", nullptr));
@@ -2538,7 +2546,8 @@ static char *build_register_json(void) {
         cJSON_AddItemToObject(st_opt, "order", p_type("integer", nullptr));
         cJSON_AddItemToObject(st_opt, "visible", p_type("boolean", nullptr));
         cJSON_AddItemToObject(st_opt, "confirm", p_type("boolean", nullptr));
-        reg("stocks.op", "Stocks watchlist (max 20). action=ls|patch; op=add|remove|clear|replace|tab|page|refresh; tab=0..2; note,order,visible,confirm", st_req, st_opt, 10000);
+        cJSON_AddItemToObject(st_opt, "items", p_type("array", nullptr));
+        reg("stocks.op", "Stocks (max 20). action=ls|patch; op=add|remove|clear|replace|tab|page|refresh", st_req, st_opt, 10000);
 
         cJSON *nt_req = cJSON_CreateObject();
         cJSON_AddItemToObject(nt_req, "action", p_type("string", nullptr));
@@ -2555,9 +2564,17 @@ static char *build_register_json(void) {
         cJSON_AddItemToObject(nt_opt, "r", p_type("integer", nullptr));
         reg("notes.op", "Notes 0..3. action=ls|get|patch", nt_req, nt_opt, 10000);
 
+        cJSON *qz_req = cJSON_CreateObject();
+        cJSON_AddItemToObject(qz_req, "action", p_type("string", nullptr));
+        cJSON *qz_opt = cJSON_CreateObject();
+        cJSON_AddItemToObject(qz_opt, "data", p_type("string", nullptr));
+        cJSON_AddItemToObject(qz_opt, "id", p_type("string", nullptr));
+        cJSON_AddItemToObject(qz_opt, "confirm", p_type("boolean", nullptr));
+        reg("quiz.op", "Quiz. action=load|start|status|result|clear", qz_req, qz_opt, 10000);
+
         cJSON *pm_opt = cJSON_CreateObject();
         cJSON_AddItemToObject(pm_opt, "op", p_type("string", nullptr));
-        cJSON_AddItemToObject(pm_opt, "mode", p_type("string", nullptr));
+        cJSON_AddItemToObject(pm_opt, "mode", p_type("integer", nullptr));
         cJSON_AddItemToObject(pm_opt, "min", p_type("integer", nullptr));
         cJSON_AddItemToObject(pm_opt, "task", p_type("string", nullptr));
         reg("pomo.ctrl", "Pomodoro timer control.", nullptr, pm_opt, 10000);

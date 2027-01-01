@@ -892,8 +892,8 @@ cJSON *ble_commands_handle(const char *command, const cJSON *params,
     }
     job_t *job = calloc(1, sizeof(*job));
     if (!job) return error_result("out_of_memory", "out of memory");
-    strncpy(job->command, command, sizeof(job->command) - 1);
-    strncpy(job->request_id, request_id, sizeof(job->request_id) - 1);
+    strlcpy(job->command, command ? command : "", sizeof(job->command));
+    strlcpy(job->request_id, request_id ? request_id : "", sizeof(job->request_id));
     job->session_generation = session_generation;
     job->params = params ? cJSON_Duplicate(params, 1) : NULL;
     if ((params && !job->params) || xQueueSend(s_jobs, &job, 0) != pdTRUE) {

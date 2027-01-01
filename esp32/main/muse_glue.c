@@ -59,7 +59,6 @@
 #if CONFIG_CAPABILITIES_REGISTRY
 #include "board_capabilities.h"
 #endif
-#include "token_fp.h"
 #include "stack_monitor.h"
 #include "wifi_known.h"
 #include "network_proxy_tls.h"

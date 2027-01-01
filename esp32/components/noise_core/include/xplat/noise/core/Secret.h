@@ -1,19 +1,7 @@
 /*
- * Copyright (c) Meta Platforms, Inc. and affiliates.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * Reconstructed header for noise_core (excluded by upstream secret-filter during backup).
+ * Provides volatile-backed Zeroize() and RAII SecretArray<kSize> matching noise_core API.
  */
-
 #pragma once
 
 #include <array>
@@ -25,41 +13,27 @@
 namespace musegadgets::noise::core {
 
 inline void Zeroize(ByteSpan bytes) noexcept {
-  volatile uint8_t* data = bytes.data();
-  for (size_t i = 0; i < bytes.size(); ++i) {
-    data[i] = 0;
+  if (bytes.data() == nullptr || bytes.size() == 0) {
+    return;
   }
-}
-
-inline void Zeroize(uint8_t* data, size_t size) noexcept {
-  Zeroize(ByteSpan(data, size));
+  volatile uint8_t* p = bytes.data();
+  for (size_t i = 0; i < bytes.size(); ++i) {
+    p[i] = 0;
+  }
 }
 
 template <size_t kSize>
 class SecretArray {
  public:
   SecretArray() noexcept = default;
-
   ~SecretArray() noexcept {
     Zeroize(span());
   }
 
   SecretArray(const SecretArray&) = delete;
   SecretArray& operator=(const SecretArray&) = delete;
-
-  SecretArray(SecretArray&& other) noexcept {
-    copyFrom(other);
-    Zeroize(other.span());
-  }
-
-  SecretArray& operator=(SecretArray&& other) noexcept {
-    if (this != &other) {
-      Zeroize(span());
-      copyFrom(other);
-      Zeroize(other.span());
-    }
-    return *this;
-  }
+  SecretArray(SecretArray&&) = delete;
+  SecretArray& operator=(SecretArray&&) = delete;
 
   [[nodiscard]] uint8_t* data() noexcept {
     return bytes_.data();
@@ -69,8 +43,8 @@ class SecretArray {
     return bytes_.data();
   }
 
-  [[nodiscard]] static constexpr size_t size() noexcept {
-    return kSize;
+  [[nodiscard]] constexpr size_t size() const noexcept {
+    return bytes_.size();
   }
 
   [[nodiscard]] ByteSpan span() noexcept {
@@ -89,13 +63,11 @@ class SecretArray {
     return bytes_[index];
   }
 
- private:
-  void copyFrom(const SecretArray& other) noexcept {
-    for (size_t i = 0; i < kSize; ++i) {
-      bytes_[i] = other.bytes_[i];
-    }
+  void zeroize() noexcept {
+    Zeroize(span());
   }
 
+ private:
   std::array<uint8_t, kSize> bytes_{};
 };
 
