@@ -37,18 +37,26 @@
   <img src="assets/Muse_Sticky_Real_Device_Showcase.jpg" alt="Muse Sticky 實機展示" width="320">
 </p>
 
-### 電子紙原生截圖（FreeType `NotoSansTC` 向量字型）
+### 電子紙原生截圖（`v3.0.53`，FreeType `NotoSansTC` 向量字型）
 
-| 首頁（`v3.0.53`） | Markdown 推播與歷史 | 股市清單（`1/2`） | 股市分頁（`2/2` 與新增） | 家電控制（2×2） |
-| :---: | :---: | :---: | :---: | :---: |
-| ![Home v3.0.53](assets/screens/sticky_home_v3053.png) | ![Markdown History](assets/screens/sticky_markdown_history.png) | ![Stocks p1](assets/screens/sticky_stocks.png) | ![Stocks p2](assets/screens/sticky_stocks_p2.png) | ![Home Assistant](assets/screens/sticky_home_assistant.png) |
+| 首頁（`v3.0.53`） | 2027 新年快樂推圖 | 工具箱（12 項功能） | 7 頁白話設定（`v3.0.53`） |
+| :---: | :---: | :---: | :---: |
+| ![Home v3.0.53](assets/screens/sticky_home_v3053.png) | ![2027 新年快樂](assets/screens/sticky_2027_newyear.png) | ![Toolbox v3.0.53](assets/screens/sticky_toolbox_v3053.png) | ![Settings v3.0.53](assets/screens/sticky_settings_v3053.png) |
+
+| Markdown 推播與歷史 | 直向注音鍵盤 | 益智遊戲中心（6 款遊戲） | 測驗（`今日小挑戰`） |
+| :---: | :---: | :---: | :---: |
+| ![Markdown History](assets/screens/sticky_markdown_history.png) | ![Zhuyin IME Portrait](assets/screens/sticky_chat_ime_portrait_v3053.png) | ![Games Center](assets/screens/sticky_games_v3053.png) | ![Quiz](assets/screens/sticky_quiz_v3053.png) |
+
+| 便利貼（4 卡總覽） | 股市清單（`1/2`） | 股市分頁（`2/2` 與新增） | 家電控制（2×2） |
+| :---: | :---: | :---: | :---: |
+| ![Sticky Notes](assets/screens/sticky_notes_v3053.png) | ![Stocks p1](assets/screens/sticky_stocks.png) | ![Stocks p2](assets/screens/sticky_stocks_p2.png) | ![Home Assistant](assets/screens/sticky_home_assistant.png) |
 
 <p align="center">
   <img src="assets/screens/sticky_calendar_landscape.png" alt="橫向農曆行事曆" width="640"><br>
   <sub>橫向農曆行事曆（800×480，含節氣、假日與 SHT40 室內溫濕度）</sub>
 </p>
 
-> *註：上方皆為 reTerminal Sticky 實機原生 `eink.snap` 截圖。舊版設計示意圖僅留存於 `assets/` 以維持 CodeCraft Hub（`codecraft-app.json`）相容性。*
+> *註：上方 13 張皆為 reTerminal Sticky 實機原生 `eink.snap` 截圖（`sticky_settings_v3053.png` 已遮蔽家中 Wi-Fi SSID 與區網 IP）。舊版設計示意圖僅留存於 `assets/` 以維持 CodeCraft Hub（`codecraft-app.json`）相容性。*
 
 ## 版本演進摘要（`v2.9.61` → `v3.0.53`）
 
