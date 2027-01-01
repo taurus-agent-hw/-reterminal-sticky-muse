@@ -1,9 +1,9 @@
-# Muse_Sticky (v3.0.50) — reTerminal Sticky Firmware
+# Muse_Sticky (v3.0.53) — reTerminal Sticky Firmware
 
 Single-board, security-hardened, FreeType-powered **Muse Gadget SDK** firmware tailored exclusively for the **Seeed Studio reTerminal Sticky** (ESP32-S3, 32 MB Flash DIO 80 MHz, 8 MB Octal PSRAM, 3.97" 800×480 SSD1677 e-paper, GT911 touch, PCF8563 RTC, SHT40, BQ27220).
 
 > **繁體中文說明**：請參閱 [README_ZH_TW.md](README_ZH_TW.md)。
-> **Version History & Release Notes**: See [CHANGELOG.md](CHANGELOG.md) and [RELEASE_NOTES_v3.0.21.md](RELEASE_NOTES_v3.0.21.md).
+> **Version History & Release Notes**: See [CHANGELOG.md](CHANGELOG.md) and [../RELEASE_NOTES_v3.0.53.md](../RELEASE_NOTES_v3.0.53.md).
 >
 > **Previous public GitHub baseline**: [`taurus-agent-hw/-reterminal-sticky-muse`](https://github.com/taurus-agent-hw/-reterminal-sticky-muse) (`v2.9.61`, 79-Patch).
 >
@@ -11,7 +11,13 @@ Single-board, security-hardened, FreeType-powered **Muse Gadget SDK** firmware t
 
 ---
 
-## What's New in v3.0.21
+## What's New in v3.0.53 (vs v3.0.21)
+
+- **Wall-Clock Deep Sleep & Nighttime Policy (`v3.0.53`)**: Daytime push wake slots (`15 / 30 / 60 min`) align to `:00/:15/:30/:45` and refresh the clock before full-boot sync; nighttime (`23:00–06:59`) updates only the hourly Roman numeral clock with zero Wi-Fi.
+- **7-Page Plain-Language Settings (`v3.0.53`)**: Reorganized into 7 categories with unified `深眠定時收推播` and `僅深眠時生效` hints.
+- **Standby Stability & Push/Chat Isolation (`v3.0.51–v3.0.52`)**: `NO_LIGHT_SLEEP` guard during battery standby refreshes, `refresh_ms < 15` partial-refresh safeguard, push/chat history slot isolation (`is_push`), unified Markdown subset renderer (`muse_eink_md.h` incl. nested lists), `fit_line()` kinsoku guard, `strlcpy` hardening (`0/0/0/0/0`), `sticky_cjk.otf` `FATAL_ERROR` guard, and `desc[1536]` moved to heap.
+
+### Earlier Foundation (`v3.0.21`)
 
 ### 1. Stocks & Quiz Multi-Page Navigation and Overflow Fixes (`v3.0.21`)
 - **Stocks Watchlist (`muse_eink_stocks.cpp`)**:
@@ -52,9 +58,9 @@ python -m esptool --chip esp32s3 -p <COM_PORT> -b 921600 --before default-reset 
 
 ```bash
 # After cloning from GitHub, populate managed_components once, apply FreeType patch, then build:
-IDF_TARGET=esp32s3 idf.py -DPROJECT_VER=3.0.22 -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.sticky;devices/sdkconfig.reterminal-sticky" reconfigure
+IDF_TARGET=esp32s3 idf.py -DPROJECT_VER=3.0.53 -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.sticky;devices/sdkconfig.reterminal-sticky" reconfigure
 patch -p1 -N -d managed_components/freeink-sdk < patches/freeink_sdk_freetype.patch
-IDF_TARGET=esp32s3 idf.py -DPROJECT_VER=3.0.22 -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.sticky;devices/sdkconfig.reterminal-sticky" build
+IDF_TARGET=esp32s3 idf.py -DPROJECT_VER=3.0.53 -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.sticky;devices/sdkconfig.reterminal-sticky" build
 ```
 
 - `dev_signing_key.pem` is the upstream shared development test key ([cmake/signing_key.cmake](cmake/signing_key.cmake)). For production releases set `CONFIG_HOMEHUB_DEV_BUILD=n` with a private signing key. `.gitignore` excludes `*.env`, `muse.env`, and `.sdk-token`.
