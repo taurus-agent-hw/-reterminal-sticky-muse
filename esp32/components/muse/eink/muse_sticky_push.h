@@ -67,9 +67,20 @@ void sticky_settings_set_save_push_images(bool save);
 
 int sticky_settings_wakeup_interval_min(void);
 int sticky_settings_kb_cand_count(void);
+void sticky_settings_set_kb_cand_count(int n);
 bool sticky_settings_kb_fuzzy_tone(void);
+void sticky_settings_set_kb_fuzzy_tone(bool on);
 bool sticky_settings_kb_learning(void);
+void sticky_settings_set_kb_learning(bool on);
 bool sticky_settings_lan_discover(void);
+void sticky_settings_set_lan_discover(bool on);
+int sticky_settings_sensors_interval_s(void);
+void sticky_settings_set_sensors_interval_s(int sec);
+float sticky_settings_alert_temp(void);
+void sticky_settings_set_alert_temp(float c);
+float sticky_settings_alert_hum(void);
+void sticky_settings_set_alert_hum(float pct);
+bool sticky_push_get_fallback_wallpaper(char *out_path, size_t cap);
 
 struct cJSON *sticky_settings_get_json(struct cJSON *keys_arr);
 bool sticky_settings_set_json(struct cJSON *params, int *out_applied);
@@ -168,11 +179,12 @@ struct cJSON *muse_eink_ha_list_json(void);
 struct cJSON *muse_eink_ha_list_json_opts(bool compact);
 
 /* Stocks watchlist compact Tuple JSON & single-slot patch (muse_eink_stocks.cpp) */
-struct cJSON *muse_eink_stocks_ls_json(void);
+struct cJSON *muse_eink_stocks_ls_json(struct cJSON *params, const char **err_code, const char **err_msg);
 struct cJSON *muse_eink_stocks_patch_json(struct cJSON *params, const char **err_code, const char **err_msg);
 
 /* Pomodoro focus timer control JSON (muse_eink_pomodoro.cpp) */
 struct cJSON *muse_eink_pomo_ctrl_json(struct cJSON *params, const char **err_code, const char **err_msg);
+struct cJSON *muse_eink_quiz_op_json(const char *action, struct cJSON *params, const char **err_code, const char **err_msg);
 struct cJSON *muse_eink_ha_control_json(const char *target, const char *op, int pct, int kelvin, char *err_code, size_t err_cap);
 
 #ifdef __cplusplus

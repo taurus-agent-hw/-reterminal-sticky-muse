@@ -115,7 +115,7 @@ case "$BOARD" in
     ;;
   reterminal-sticky)
     TARGET=esp32s3
-    DEFAULTS="$DEFAULTS;devices/sdkconfig.muse;devices/sdkconfig.$BOARD"
+    DEFAULTS="$DEFAULTS;devices/sdkconfig.$BOARD"
     PORTS="/dev/cu.usbserial-* /dev/cu.wchusbserial* /dev/ttyUSB* /dev/cu.usbmodem* /dev/ttyACM*"
     ;;
   reterminal-sticky-link)

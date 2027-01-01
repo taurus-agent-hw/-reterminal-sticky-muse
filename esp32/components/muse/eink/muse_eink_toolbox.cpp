@@ -6,13 +6,21 @@
 #include "muse_eink_games.h"
 #include "muse_eink_stocks.h"
 #include "muse_eink_ha.h"
+#include "muse_eink_tuner.h"
+#include "muse_eink_quiz.h"
+#include "taurus/muse_photo_clock_core.h"
 #include "muse_eink_weather.h"
 #include "muse_eink_notes.h"
 #include "muse_eink_pomodoro.h"
 #include "muse_eink_calendar.h"
 #include "muse_eink_taurus_chat.h"
 #include "muse_eink_priv.h"
+#include "muse_gesture.h"
+#include "muse_eink_otadata.h"
 #include "muse_sticky_push.h"
+extern "C" {
+#include "sticky_env_rtc.h"
+}
 #include "muse_clock.h"
 #include <ctime>
 
@@ -45,6 +53,8 @@ static bool s_album_open = false;
 static int s_album_count = 0;
 static int s_album_page = 0;
 static int s_album_detail = -1;
+static int s_delete_confirm_idx = -1;
+static int64_t s_delete_confirm_until_us = 0;
 static char s_album_paths[kAlbumMax][96] = {};
 static int64_t s_album_ts[kAlbumMax] = {};
 
@@ -57,6 +67,8 @@ static void album_reload(void)
     if (s_album_page >= total_pages) s_album_page = total_pages - 1;
     if (s_album_page < 0) s_album_page = 0;
     if (s_album_detail >= s_album_count) s_album_detail = -1;
+    s_delete_confirm_idx = -1;
+    s_delete_confirm_until_us = 0;
 }
 
 static void draw_g4_scaled(freeink::ui::DisplayTarget *t, const char *path, int dx, int dy, int dw, int dh)
@@ -86,21 +98,32 @@ static void draw_g4_scaled(freeink::ui::DisplayTarget *t, const char *path, int 
         return 3 - ((msb << 1) | lsb); /* 0:Black, 1:DarkGray, 2:LightGray, 3:White */
     };
     const bool is_thumb = (dw <= 220);
+    /* P1-12: preserve image aspect ratio (sw x sh) letterboxed inside (dx, dy, dw, dh). */
+    int rw = dw;
+    int rh = (int)(((int64_t)dw * sh) / sw);
+    if (rh > dh) {
+        rh = dh;
+        rw = (int)(((int64_t)dh * sw) / sh);
+    }
+    if (rw < 1) rw = 1;
+    if (rh < 1) rh = 1;
+    const int ox = dx + (dw - rw) / 2;
+    const int oy = dy + (dh - rh) / 2;
 
-    for (int y = 0; y < dh; ++y) {
-        int sy0 = (int)(((int64_t)y * sh) / dh);
-        int sy1 = (int)(((int64_t)(y + 1) * sh) / dh);
+    for (int y = 0; y < rh; ++y) {
+        int sy0 = (int)(((int64_t)y * sh) / rh);
+        int sy1 = (int)(((int64_t)(y + 1) * sh) / rh);
         if (sy1 <= sy0) sy1 = sy0 + 1;
         if (sy1 > sh) sy1 = sh;
         int run_start = 0;
         int run_col = -1;
-        for (int x = 0; x < dw; ++x) {
+        for (int x = 0; x < rw; ++x) {
             int col = 3;
             if (!is_thumb) {
-                col = sample_level((int)(((int64_t)x * sw) / dw), sy0);
+                col = sample_level((int)(((int64_t)x * sw) / rw), sy0);
             } else {
-                int sx0 = (int)(((int64_t)x * sw) / dw);
-                int sx1 = (int)(((int64_t)(x + 1) * sw) / dw);
+                int sx0 = (int)(((int64_t)x * sw) / rw);
+                int sx1 = (int)(((int64_t)(x + 1) * sw) / rw);
                 if (sx1 <= sx0) sx1 = sx0 + 1;
                 if (sx1 > sw) sx1 = sw;
                 int sum = 0, cnt = 0;
@@ -119,18 +142,18 @@ static void draw_g4_scaled(freeink::ui::DisplayTarget *t, const char *path, int 
                 if (run_col >= 0 && run_col < 3 && x > run_start) {
                     Color c = (run_col == 0) ? Color::Black :
                               (run_col == 1) ? Color::DarkGray : Color::LightGray;
-                    t->fill(Rect{(int16_t)(dx + run_start), (int16_t)(dy + y),
+                    t->fill(Rect{(int16_t)(ox + run_start), (int16_t)(oy + y),
                                  (int16_t)(x - run_start), 1}, Paint::solid(c));
                 }
                 run_col = col;
                 run_start = x;
             }
         }
-        if (run_col >= 0 && run_col < 3 && dw > run_start) {
+        if (run_col >= 0 && run_col < 3 && rw > run_start) {
             Color c = (run_col == 0) ? Color::Black :
                       (run_col == 1) ? Color::DarkGray : Color::LightGray;
-            t->fill(Rect{(int16_t)(dx + run_start), (int16_t)(dy + y),
-                         (int16_t)(dw - run_start), 1}, Paint::solid(c));
+            t->fill(Rect{(int16_t)(ox + run_start), (int16_t)(oy + y),
+                         (int16_t)(rw - run_start), 1}, Paint::solid(c));
         }
     }
     free(bits);
@@ -153,8 +176,9 @@ static void format_short_ts(int64_t ts, int idx, char *out, size_t cap)
     }
 }
 
-static constexpr int kAppCount = 11;
+static constexpr int kAppCount = 12;
 static constexpr int kGridSlots = 12;
+static constexpr int kTotalPages = (kAppCount + kGridSlots - 1) / kGridSlots;
 
 struct AppTile {
     const char *label;
@@ -170,51 +194,16 @@ static constexpr AppTile kApps[kAppCount] = {
     {"番茄鐘", false},
     {"行事曆", false},
     {"推圖相簿", false},
-    {"對話紀錄", false},
     {"設定",   false},
     {"家電",   false},
+    {"吉他調音", false},
+    {"測驗",   false},
 };
 
-static esp_err_t write_otadata_direct(const esp_partition_t *part)
-{
-    if (!part) return ESP_ERR_INVALID_ARG;
-    const esp_partition_t *otadata = esp_partition_find_first(
-        ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_OTA, nullptr);
-    if (!otadata) return ESP_ERR_NOT_FOUND;
+static int s_page = 0;
+static muse_eink_gesture::GestureRecognizer s_gesture{};
 
-    /* Count actual OTA app partitions in partition table (e.g. ota_0=0, ota_2=1)
-     * instead of assuming contiguous subtypes, because ota_1 was merged into ota_0. */
-    uint32_t ota_count = 0;
-    uint32_t target_idx = UINT32_MAX;
-    esp_partition_iterator_t it = esp_partition_find(
-        ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, nullptr);
-    while (it != nullptr) {
-        const esp_partition_t *p = esp_partition_get(it);
-        if (p && p->subtype >= ESP_PARTITION_SUBTYPE_APP_OTA_0 &&
-            p->subtype < ESP_PARTITION_SUBTYPE_APP_OTA_MAX) {
-            if (p->address == part->address) {
-                target_idx = ota_count;
-            }
-            ++ota_count;
-        }
-        it = esp_partition_next(it);
-    }
-    if (ota_count == 0 || target_idx == UINT32_MAX) {
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    esp_err_t err = esp_partition_erase_range(otadata, 0, otadata->size);
-    if (err != ESP_OK) return err;
-
-    esp_ota_select_entry_t entry{};
-    memset(&entry, 0xFF, sizeof(entry));
-    /* Bootloader selects partition (ota_seq - 1) % ota_count; set ESP_OTA_IMG_VALID
-     * so CrossPlay/E-Book (ota_2) boots directly without triggering rollback. */
-    entry.ota_seq = target_idx + 1;
-    entry.ota_state = ESP_OTA_IMG_VALID;
-    entry.crc = esp_rom_crc32_le(UINT32_MAX, reinterpret_cast<const uint8_t *>(&entry.ota_seq), sizeof(entry.ota_seq));
-    return esp_partition_write(otadata, 0, &entry, sizeof(entry));
-}
+using muse_eink::write_otadata_direct;
 
 static bool ota2_is_valid_app(void)
 {
@@ -226,8 +215,8 @@ static bool ota2_is_valid_app(void)
         desc.magic_word == ESP_APP_DESC_MAGIC_WORD) {
         return true;
     }
-    uint8_t magic = 0;
-    return esp_partition_read(ota2, 0, &magic, 1) == ESP_OK && magic == 0xE9;
+    /* P0-9: require valid ESP_APP_DESC_MAGIC_WORD, reject bare 0xE9 */
+    return false;
 }
 
 static void launch_crossplay_ota2(void)
@@ -246,13 +235,36 @@ static void launch_crossplay_ota2(void)
 
 static void draw_circle_outline(freeink::ui::DisplayTarget *t, int cx, int cy, int r, int thick)
 {
-    const int steps = r * 6 + 24;
-    for (int i = 0; i < steps; ++i) {
-        float a = (float)i * 6.2831853f / (float)steps;
-        int x = cx + (int)lroundf((float)r * cosf(a));
-        int y = cy + (int)lroundf((float)r * sinf(a));
-        t->fill(Rect{(int16_t)(x - thick / 2), (int16_t)(y - thick / 2),
-                     (int16_t)thick, (int16_t)thick}, Paint::solid(Color::Black));
+    if (!t || r <= 0 || thick <= 0) return;
+    const Paint ink = Paint::solid(Color::Black);
+    const int ro = r + thick / 2;
+    const int ri = (ro > thick) ? (ro - thick) : 0;
+    const int ro2 = ro * ro;
+    const int ri2 = ri * ri;
+    int xo = ro;
+    int xi = ri;
+    for (int dy = 0; dy <= ro; ++dy) {
+        while (xo > 0 && xo * xo + dy * dy > ro2) --xo;
+        const bool has_inner = (ri > 0 && dy < ri);
+        if (has_inner) {
+            while (xi > 0 && xi * xi + dy * dy > ri2) --xi;
+        }
+        const int y_top = cy - dy;
+        const int y_bot = cy + dy;
+        if (!has_inner || xi >= xo) {
+            t->fill(Rect{(int16_t)(cx - xo), (int16_t)y_top, (int16_t)(xo * 2 + 1), 1}, ink);
+            if (dy != 0) {
+                t->fill(Rect{(int16_t)(cx - xo), (int16_t)y_bot, (int16_t)(xo * 2 + 1), 1}, ink);
+            }
+        } else {
+            const int span_w = xo - xi;
+            t->fill(Rect{(int16_t)(cx - xo), (int16_t)y_top, (int16_t)span_w, 1}, ink);
+            t->fill(Rect{(int16_t)(cx + xi + 1), (int16_t)y_top, (int16_t)span_w, 1}, ink);
+            if (dy != 0) {
+                t->fill(Rect{(int16_t)(cx - xo), (int16_t)y_bot, (int16_t)span_w, 1}, ink);
+                t->fill(Rect{(int16_t)(cx + xi + 1), (int16_t)y_bot, (int16_t)span_w, 1}, ink);
+            }
+        }
     }
 }
 
@@ -346,13 +358,6 @@ static void draw_app_icon(freeink::ui::DisplayTarget *t, int idx, int cx, int cy
         draw_line_thick(t, cx + 1,  cy + 3,  cx + 10, cy - 6, 3);
         draw_line_thick(t, cx + 10, cy - 6,  cx + 18, cy + 12, 3);
     } else if (idx == 8) {
-        /* Chat History (Speech bubble + text lines) */
-        t->stroke(Rect{(int16_t)(cx - 22), (int16_t)(cy - 17), 44, 28}, ink, 3, 7);
-        t->fill(Rect{(int16_t)(cx - 14), (int16_t)(cy - 8), 28, 3}, ink);
-        t->fill(Rect{(int16_t)(cx - 14), (int16_t)(cy + 0), 20, 3}, ink);
-        draw_line_thick(t, cx - 12, cy + 11, cx - 16, cy + 20, 3);
-        draw_line_thick(t, cx - 16, cy + 20, cx - 3,  cy + 11, 3);
-    } else if (idx == 9) {
         /* Settings (Gear) */
         draw_circle_outline(t, cx, cy, 13, 3);
         draw_circle_outline(t, cx, cy, 5, 3);
@@ -364,17 +369,32 @@ static void draw_app_icon(freeink::ui::DisplayTarget *t, int idx, int cx, int cy
         draw_line_thick(t, cx + 10, cy + 10, cx + 14, cy + 14, 4);
         draw_line_thick(t, cx + 14, cy - 14, cx + 10, cy - 10, 4);
         draw_line_thick(t, cx - 10, cy + 10, cx - 14, cy + 14, 4);
-    } else if (idx == 10) {
+    } else if (idx == 9) {
         /* Home Assistant Smart Home (House + Switch Dot) */
         draw_line_thick(t, cx, cy - 20, cx - 20, cy - 2, 3);
         draw_line_thick(t, cx, cy - 20, cx + 20, cy - 2, 3);
         t->stroke(Rect{(int16_t)(cx - 15), (int16_t)(cy - 2), 30, 20}, ink, 3, 4);
         draw_circle_outline(t, cx, cy + 8, 5, 3);
+    } else if (idx == 10) {
+        /* Guitar Tuner (Tuning Fork / Pick Outline) */
+        draw_line_thick(t, cx - 8, cy - 20, cx - 8, cy - 1, 3);
+        draw_line_thick(t, cx + 8, cy - 20, cx + 8, cy - 1, 3);
+        draw_line_thick(t, cx - 8, cy - 1, cx, cy + 6, 3);
+        draw_line_thick(t, cx + 8, cy - 1, cx, cy + 6, 3);
+        draw_line_thick(t, cx, cy + 6, cx, cy + 20, 3);
+        draw_circle_outline(t, cx, cy - 11, 3, 2);
+    } else if (idx == 11) {
+        /* Quiz (Checklist / Question Card with Checkmark) */
+        t->stroke(Rect{(int16_t)(cx - 17), (int16_t)(cy - 19), 34, 38}, ink, 3, 5);
+        t->fill(Rect{(int16_t)(cx - 8), (int16_t)(cy - 22), 16, 6}, ink, 2);
+        draw_line_thick(t, cx - 9, cy - 4, cx - 3, cy + 2, 3);
+        draw_line_thick(t, cx - 3, cy + 2, cx + 9, cy - 10, 3);
+        t->fill(Rect{(int16_t)(cx - 9), (int16_t)(cy + 9), 18, 3}, ink);
     }
 }
 
 static constexpr int kHeaderH = 66;
-static constexpr int kFooterH = 38;
+static constexpr int kFooterH = 56;
 
 static Rect grid_cell_rect(int idx, int W, int H)
 {
@@ -399,8 +419,12 @@ static Rect grid_cell_rect(int idx, int W, int H)
 void toolbox_open(void)
 {
     s_open = true;
+    s_page = 0;
+    s_gesture.reset();
     s_album_open = false;
     s_album_detail = -1;
+    s_delete_confirm_idx = -1;
+    s_delete_confirm_until_us = 0;
     s_switching_ota2 = false;
     s_notice[0] = '\0';
     navigation_changed();
@@ -410,8 +434,12 @@ void toolbox_open(void)
 void toolbox_close(void)
 {
     s_open = false;
+    s_page = 0;
+    s_gesture.reset();
     s_album_open = false;
     s_album_detail = -1;
+    s_delete_confirm_idx = -1;
+    s_delete_confirm_until_us = 0;
     s_switching_ota2 = false;
     navigation_changed();
     request_draw();
@@ -497,13 +525,15 @@ void toolbox_screen(Screen &frame)
         if (s_album_detail >= 0 && s_album_detail < s_album_count) {
             draw_text_centered(W / 2, 16, FONT_M28, "圖片預覽");
             char ts_buf[32];
+            char cap_buf[64];
             format_short_ts(s_album_ts[s_album_detail], s_album_detail, ts_buf, sizeof(ts_buf));
-            draw_text(W - 130, 24, FONT_M16, ts_buf);
+            muse_photo_clock::formatPortraitAlbumCaption(ts_buf, "", cap_buf, sizeof(cap_buf));
+            draw_text(W - 130, 24, FONT_M16, cap_buf);
 
             const int img_top = kHeaderH + 14;
             const int btn_h = 54;
             const int btn_y = H - btn_h - 18;
-            const int max_h = btn_y - img_top - 18;
+            const int max_h = btn_y - img_top - 34;
             const int max_w = W - 48;
             int pw = max_w;
             int ph = (pw * H) / W;
@@ -527,9 +557,16 @@ void toolbox_screen(Screen &frame)
             const char *labels[3] = {"全螢幕檢視", "設為休眠圖", "刪除圖片"};
             for (int b = 0; b < 3; ++b) {
                 const int bx = 16 + b * (bw + gap);
-                t->stroke(Rect{(int16_t)bx, (int16_t)btn_y, (int16_t)bw, (int16_t)btn_h},
-                          Paint::solid(Color::Black), 2, 6);
-                draw_text_centered(bx + bw / 2, btn_y + 15, FONT_M16, labels[b]);
+                const bool armed_del = (b == 2 && s_delete_confirm_idx == s_album_detail);
+                if (armed_del) {
+                    t->fill(Rect{(int16_t)bx, (int16_t)btn_y, (int16_t)bw, (int16_t)btn_h},
+                            Paint::solid(Color::Black), 6);
+                    draw_text_centered(bx + bw / 2, btn_y + 15, FONT_M16, "確認刪除?", Color::White);
+                } else {
+                    t->stroke(Rect{(int16_t)bx, (int16_t)btn_y, (int16_t)bw, (int16_t)btn_h},
+                              Paint::solid(Color::Black), 2, 6);
+                    draw_text_centered(bx + bw / 2, btn_y + 15, FONT_M16, labels[b]);
+                }
             }
             return;
         }
@@ -576,9 +613,13 @@ void toolbox_screen(Screen &frame)
         if (s_album_page > 0) {
             draw_text(20, fy + 16, FONT_M20, "< 上一頁");
         }
-        char pg_buf[48];
-        snprintf(pg_buf, sizeof(pg_buf), "第 %d / %d 頁", s_album_page + 1, total_pages);
-        draw_text_centered(W / 2, fy + 18, FONT_M16, pg_buf);
+        if (s_notice[0]) {
+            draw_text_centered(W / 2, fy + 18, FONT_M16, s_notice);
+        } else {
+            char pg_buf[48];
+            snprintf(pg_buf, sizeof(pg_buf), "第 %d / %d 頁", s_album_page + 1, total_pages);
+            draw_text_centered(W / 2, fy + 18, FONT_M16, pg_buf);
+        }
         if (s_album_page + 1 < total_pages) {
             draw_text(W - 110, fy + 16, FONT_M20, "下一頁 >");
         }
@@ -591,10 +632,17 @@ void toolbox_screen(Screen &frame)
     t->line(freeink::ui::Point{20, 34}, freeink::ui::Point{34, 46}, 2, Paint::solid(Color::Black));
     t->fill(Rect{22, 33, 24, 3}, Paint::solid(Color::Black));
     draw_text_centered(W / 2, 16, FONT_M28, "工具箱");
-    /* Top-right close/back 'X' button for two-handed ergonomics */
-    t->line(freeink::ui::Point{(int16_t)(W - 44), 24}, freeink::ui::Point{(int16_t)(W - 24), 44}, 2, Paint::solid(Color::Black));
-    t->line(freeink::ui::Point{(int16_t)(W - 24), 24}, freeink::ui::Point{(int16_t)(W - 44), 44}, 2, Paint::solid(Color::Black));
+    /* Show compact firmware version on top-right instead of duplicate 'X' close button */
+    {
+        char ver_str[40];
+        snprintf(ver_str, sizeof(ver_str), "v%s", esp_app_get_description()->version);
+        int vw = text_width(FONT_M16, ver_str);
+        draw_text(W - 18 - vw, 24, FONT_M16, ver_str);
+    }
     t->fill(Rect{0, (int16_t)kHeaderH, (int16_t)W, 2}, Paint::solid(Color::Black));
+
+    if (s_page < 0) s_page = 0;
+    if (s_page >= kTotalPages) s_page = kTotalPages - 1;
 
     const bool land = (W > H);
     const int cols = land ? 4 : 3;
@@ -614,46 +662,104 @@ void toolbox_screen(Screen &frame)
                 Paint::solid(Color::Black));
     }
 
-    /* 12-Grid Icon Cells */
-    for (int i = 0; i < kGridSlots; ++i) {
-        Rect cell = grid_cell_rect(i, W, H);
+    /* Paged 4x3 / 3x4 Grid Icon Cells */
+    const int base_idx = s_page * kGridSlots;
+    for (int slot = 0; slot < kGridSlots; ++slot) {
+        Rect cell = grid_cell_rect(slot, W, H);
         const int cx = cell.x + cell.width / 2;
         const int cy = cell.y + cell.height / 2;
+        const int app_idx = base_idx + slot;
 
-        if (i < kAppCount) {
-            draw_app_icon(t, i, cx, cy - 16);
-            draw_text_centered(cx, cy + 28, FONT_M20, kApps[i].label);
-            if (kApps[i].is_cross_os) {
+        if (app_idx < kAppCount) {
+            draw_app_icon(t, app_idx, cx, cy - 16);
+            draw_text_centered(cx, cy + 28, FONT_M20, kApps[app_idx].label);
+            if (kApps[app_idx].is_cross_os) {
                 t->fill(Rect{(int16_t)(cell.x + cell.width - 18), (int16_t)(cell.y + 14), 7, 7},
                         Paint::solid(Color::Black), 3);
             }
-        } else {
-            /* Keep unused cells clean */
         }
     }
 
+    /* Bottom Pagination Bar: vector < | page dots ● ○ | vector > */
+    const int fcy = grid_bottom + (H - grid_bottom) / 2;
     if (s_notice[0]) {
-        draw_text_centered(W / 2, grid_bottom + 10, FONT_M16, s_notice);
+        draw_text_centered(W / 2, fcy - 8, FONT_M16, s_notice);
     } else {
-        char ver_str[48];
-        snprintf(ver_str, sizeof(ver_str), "Muse v%s", esp_app_get_description()->version);
-        draw_text_centered(W / 2, grid_bottom + 10, FONT_M16, ver_str);
+        if (s_page > 0) {
+            const int lx = 48;
+            t->line(freeink::ui::Point{(int16_t)(lx + 7), (int16_t)(fcy - 10)},
+                    freeink::ui::Point{(int16_t)(lx - 5), (int16_t)fcy}, 2, Paint::solid(Color::Black));
+            t->line(freeink::ui::Point{(int16_t)(lx - 5), (int16_t)fcy},
+                    freeink::ui::Point{(int16_t)(lx + 7), (int16_t)(fcy + 10)}, 2, Paint::solid(Color::Black));
+        }
+        if (kTotalPages > 1) {
+            const int dot_gap = 24;
+            const int dots_x0 = W / 2 - ((kTotalPages - 1) * dot_gap) / 2;
+            for (int p_i = 0; p_i < kTotalPages; ++p_i) {
+                const int dx = dots_x0 + p_i * dot_gap;
+                if (p_i == s_page) {
+                    t->fill(Rect{(int16_t)(dx - 6), (int16_t)(fcy - 6), 12, 12},
+                            Paint::solid(Color::Black), 6);
+                } else {
+                    draw_circle_outline(t, dx, fcy, 6, 2);
+                }
+            }
+        }
+        if (s_page + 1 < kTotalPages) {
+            const int rx = W - 48;
+            t->line(freeink::ui::Point{(int16_t)(rx - 7), (int16_t)(fcy - 10)},
+                    freeink::ui::Point{(int16_t)(rx + 5), (int16_t)fcy}, 2, Paint::solid(Color::Black));
+            t->line(freeink::ui::Point{(int16_t)(rx + 5), (int16_t)fcy},
+                    freeink::ui::Point{(int16_t)(rx - 7), (int16_t)(fcy + 10)}, 2, Paint::solid(Color::Black));
+        }
     }
 }
 
 bool toolbox_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us)
 {
-    (void)now_us;
-    if (!down || is_move) return true;
     if (s_switching_ota2) return true;
+    if (!s_album_open || s_album_detail < 0) {
+        const auto ev = s_gesture.feed(x, y, down, is_move, now_us);
+        if (ev.kind == muse_eink_gesture::GestureKind::SwipeLeft ||
+            ev.kind == muse_eink_gesture::GestureKind::SwipeRight) {
+            const int dir = (ev.kind == muse_eink_gesture::GestureKind::SwipeLeft) ? 1 : -1;
+            if (!s_album_open) {
+                int nxt = std::clamp(s_page + dir, 0, kTotalPages - 1);
+                if (nxt != s_page) {
+                    s_page = nxt;
+                    request_draw();
+                }
+            } else if (s_album_count > 0) {
+                const int total_pages = std::max(1, (s_album_count + 5) / 6);
+                int nxt = std::clamp(s_album_page + dir, 0, total_pages - 1);
+                if (nxt != s_album_page) {
+                    s_album_page = nxt;
+                    request_draw();
+                }
+            }
+            return true;
+        }
+        if (ev.kind != muse_eink_gesture::GestureKind::Tap &&
+            ev.kind != muse_eink_gesture::GestureKind::LongPress) {
+            return true;
+        }
+        x = ev.x;
+        y = ev.y;
+    } else if (!down || is_move) {
+        return true;
+    }
 
     const int W = g_w, H = g_h;
     if (s_album_open) {
         if (y <= kHeaderH + 10 && x <= 144) {
             if (s_album_detail >= 0) {
                 s_album_detail = -1;
+                s_delete_confirm_idx = -1;
+                s_delete_confirm_until_us = 0;
             } else {
                 s_album_open = false;
+                s_delete_confirm_idx = -1;
+                s_delete_confirm_until_us = 0;
             }
             request_draw();
             return true;
@@ -668,28 +774,49 @@ bool toolbox_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us
                     const int bx = 16 + b * (bw + gap);
                     if (x >= bx && x <= bx + bw) {
                         if (b == 0) {
+                            s_delete_confirm_idx = -1;
+                            s_delete_confirm_until_us = 0;
                             char path_copy[96];
                             snprintf(path_copy, sizeof(path_copy), "%s", s_album_paths[s_album_detail]);
-                            s_album_open = false;
-                            s_album_detail = -1;
-                            s_open = false;
-                            muse_eink_show_saved_g4(path_copy);
+                            if (muse_eink_show_saved_g4(path_copy)) {
+                                s_album_open = false;
+                                s_album_detail = -1;
+                                s_open = false;
+                                navigation_changed();
+                            } else {
+                                snprintf(s_notice, sizeof(s_notice), "顯示失敗（請確認直橫方向）");
+                                s_notice_until_us = esp_timer_get_time() + 3000000LL;
+                                request_draw();
+                            }
                         } else if (b == 1) {
+                            s_delete_confirm_idx = -1;
+                            s_delete_confirm_until_us = 0;
                             bool ok = sticky_push_pin_wallpaper_file(s_album_paths[s_album_detail]);
                             snprintf(s_notice, sizeof(s_notice), "%s",
                                      ok ? "已設為休眠圖片" : "設定休眠圖片失敗");
                             s_notice_until_us = esp_timer_get_time() + 3000000LL;
                             request_draw();
                         } else if (b == 2) {
-                            bool ok = sticky_push_delete_image(s_album_paths[s_album_detail]);
-                            if (ok) {
-                                s_album_detail = -1;
-                                album_reload();
+                            const int64_t now_t = esp_timer_get_time();
+                            if (s_delete_confirm_idx != s_album_detail || now_t > s_delete_confirm_until_us) {
+                                s_delete_confirm_idx = s_album_detail;
+                                s_delete_confirm_until_us = now_t + 4000000LL;
+                                snprintf(s_notice, sizeof(s_notice), "再按一次刪除圖片（4 秒內）");
+                                s_notice_until_us = s_delete_confirm_until_us;
+                                request_draw();
+                            } else {
+                                s_delete_confirm_idx = -1;
+                                s_delete_confirm_until_us = 0;
+                                bool ok = sticky_push_delete_image(s_album_paths[s_album_detail]);
+                                if (ok) {
+                                    s_album_detail = -1;
+                                    album_reload();
+                                }
+                                snprintf(s_notice, sizeof(s_notice), "%s",
+                                         ok ? "已刪除圖片" : "刪除圖片失敗");
+                                s_notice_until_us = esp_timer_get_time() + 2500000LL;
+                                request_draw();
                             }
-                            snprintf(s_notice, sizeof(s_notice), "%s",
-                                     ok ? "已刪除圖片" : "刪除圖片失敗");
-                            s_notice_until_us = esp_timer_get_time() + 2500000LL;
-                            request_draw();
                         }
                         return true;
                     }
@@ -728,13 +855,32 @@ bool toolbox_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us
         return true;
     }
 
-    if (y <= kHeaderH + 10 && (x <= 144 || x >= W - 110)) {
+    /* Left back arrow only (top-right X removed) */
+    if (y <= kHeaderH + 10 && x <= 144) {
         toolbox_close();
         return true;
     }
 
-    for (int i = 0; i < kAppCount; ++i) {
-        Rect c = grid_cell_rect(i, W, H);
+    /* Footer pagination arrows (guarded when notice covers footer, P1-11) */
+    const int grid_bottom_y = H - kFooterH;
+    if (y >= grid_bottom_y) {
+        if (!s_notice[0]) {
+            if (x <= 120 && s_page > 0) {
+                --s_page;
+                request_draw();
+            } else if (x >= W - 120 && s_page + 1 < kTotalPages) {
+                ++s_page;
+                request_draw();
+            }
+        }
+        return true;
+    }
+
+    const int base_idx = s_page * kGridSlots;
+    for (int slot = 0; slot < kGridSlots; ++slot) {
+        const int i = base_idx + slot;
+        if (i >= kAppCount) break;
+        Rect c = grid_cell_rect(slot, W, H);
         if (x >= c.x && x <= c.x + c.width && y >= c.y && y <= c.y + c.height) {
             if (i == 0) {
                 s_open = false;
@@ -757,6 +903,7 @@ bool toolbox_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us
                 s_open = false;
                 calendar_open_from_toolbox();
             } else if (i == 7) {
+                s_gesture.reset();
                 s_album_open = true;
                 s_album_detail = -1;
                 s_album_page = 0;
@@ -764,13 +911,16 @@ bool toolbox_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us
                 request_draw();
             } else if (i == 8) {
                 s_open = false;
-                taurus_chat_open_reader();
+                muse_ui_open_settings_from_toolbox();
             } else if (i == 9) {
                 s_open = false;
-                muse_ui_open_settings_from_toolbox();
+                ha_open();
             } else if (i == 10) {
                 s_open = false;
-                ha_open();
+                tuner_open();
+            } else if (i == 11) {
+                s_open = false;
+                quiz_open();
             }
             return true;
         }
@@ -789,6 +939,16 @@ bool toolbox_handle_key(bool is_up)
         if (nxt >= total_pages) nxt = total_pages - 1;
         if (nxt != s_album_page) {
             s_album_page = nxt;
+            request_draw();
+        }
+        return true;
+    }
+    if (!s_album_open && kTotalPages > 1) {
+        int nxt = s_page + (is_up ? -1 : 1);
+        if (nxt < 0) nxt = 0;
+        if (nxt >= kTotalPages) nxt = kTotalPages - 1;
+        if (nxt != s_page) {
+            s_page = nxt;
             request_draw();
         }
         return true;
@@ -816,11 +976,18 @@ bool toolbox_tick(void)
         s_notice_until_us = esp_timer_get_time() + 3500000LL;
         return true;
     }
-    if (s_notice[0] && esp_timer_get_time() >= s_notice_until_us) {
-        s_notice[0] = '\0';
-        return true;
+    bool dirty = false;
+    const int64_t now_t = esp_timer_get_time();
+    if (s_delete_confirm_idx >= 0 && now_t >= s_delete_confirm_until_us) {
+        s_delete_confirm_idx = -1;
+        s_delete_confirm_until_us = 0;
+        dirty = true;
     }
-    return false;
+    if (s_notice[0] && now_t >= s_notice_until_us) {
+        s_notice[0] = '\0';
+        dirty = true;
+    }
+    return dirty;
 }
 
 }  // namespace muse_eink

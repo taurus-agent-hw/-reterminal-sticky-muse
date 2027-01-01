@@ -10,9 +10,11 @@
 ## Highlights
 - **Smaller Binary & More Headroom**: `muse-gadget.bin` reduced to `3,805,184 B` (`0x3a1000`, `48%` free in `0x700000` slot) — **128 KB smaller** than `v2.9.93`. Memory gate **PASS**.
 - **Source Slimming (-40.3%)**: Deleted 211 obsolete/non-Sticky files (`34.41 MB → 20.55 MB`) plus 6 unreferenced non-Sticky partition/sdkconfig files. Kept Chinese + English fonts only and preserved `components/muse_apps/`.
-- **Security & Code Quality**: **0/0/0/0/0** unsafe C APIs (`strcpy`/`strcat`/`sprintf`/`atoi`/`gets`) across `main/` and `components/muse/`. `.env` / `.sdk-token` / `muse.env` ignored in `.gitignore`. `0` hardcoded secrets, `0` isolation leaks.
+- **Security & Code Quality (`PDCA #325`)**: Upgraded 4 `strncpy` calls in `main/noise_control.cpp` to NULL-safe `strlcpy`. Note: prebuilt `muse-gadget.bin` was compiled before `PDCA #325`.
+- **Prior Baseline Audit**: **0/0/0/0/0** unsafe C APIs (`strcpy`/`strcat`/`sprintf`/`atoi`/`gets`) across `main/` and `components/muse/`. `.env` / `.sdk-token` / `muse.env` ignored in `.gitignore`. `0` hardcoded secrets, `0` isolation leaks.
+- **Stocks Muse API (`PDCA #327`)**: Added tab rename (`op: "tab"`), page switch (`op: "page"`), public-site refresh (`op: "refresh"`), and cached quote readout (`p`/`d`/`pct`/`cur`/`v`/`src`) to `stocks.ls` / `stocks.patch`. Primary quote data remains TWSE MIS / Yahoo Finance / Finnhub.
 - **Power & UI Regressions**: Includes `pdca317` BT modem sleep, `pdca312` concentric arc Wi-Fi icon, and `pdca315` dual power-save settings (`每小時(極致省電)` / `靜默聯網(無觸控)`).
-- **Companion `sticky-zhuyin-ime` (`v2.9.33-B167-pdca321`)**: Integrated `pdca318` (ZWS/keycap sanitizer), `pdca320` (`canEraseWithinRegion()`), `pdca321` (Traditional Chinese Kinsoku), and cleaned `__pycache__/*.pyc`.
+- **Companion `sticky-zhuyin-ime` (`v2.9.33-B170-pdca324`)**: Integrated `pdca318` (ZWS/keycap sanitizer), `pdca320` (`canEraseWithinRegion()`), `pdca321` (Traditional Chinese Kinsoku), and cleaned `__pycache__/*.pyc`.
 
 ## Summary of Changes Since `v2.9.61`
 - **v2.9.91 – v2.9.94**: Single-board slimming (-40.3%), zero unsafe C APIs, BT modem sleep (`pdca317`), concentric arc Wi-Fi badge (`pdca312`), dual power-save settings (`pdca315`), 128 KB smaller binary (`0x3a1000`, 48% free).

@@ -55,10 +55,18 @@ else()
 endif()
 
 # Requirements resolve before Kconfig, so they're unconditional.
+set(ble_inc "include")
+set(ble_priv_inc "." "smp" "haptics" "seal")
+if(CONFIG_MUSE_GADGET_BLE_AUDIO OR EXISTS "${CMAKE_CURRENT_LIST_DIR}/${protocols}")
+    list(APPEND ble_inc "${protocols}")
+endif()
+if(CONFIG_MUSE_GADGET_BLE_AUDIO OR EXISTS "${CMAKE_CURRENT_LIST_DIR}/${portable}/mg_device_session/include")
+    list(APPEND ble_priv_inc "${portable}/mg_device_session/include")
+endif()
 idf_component_register(
     SRCS ${srcs}
-    INCLUDE_DIRS "include" ${protocols}
-    PRIV_INCLUDE_DIRS "." "smp" "haptics" "seal" "${portable}/mg_device_session/include"
+    INCLUDE_DIRS ${ble_inc}
+    PRIV_INCLUDE_DIRS ${ble_priv_inc}
     LDFRAGMENTS "linker.lf"   # CONFIG_MUSE_STATIC_BUFFERS_IN_PSRAM
     REQUIRES   # video: the receive ring every transport shares (mg_video.h)
     PRIV_REQUIRES bt nvs_flash mbedtls esp_partition esp_timer esp_app_format esp_bootloader_format bootloader_support app_update libsbc liblc3 libopus muse_restart muse_image_id log_tee

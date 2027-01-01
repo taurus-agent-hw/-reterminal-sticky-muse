@@ -42,6 +42,8 @@
 
 static const char *TAG = "muse_audio";
 
+extern void muse_voice_set_mic_paused(bool paused) __attribute__((weak));
+
 #define CHANNELS 2
 #define HPF_HZ 80.0f
 
@@ -131,6 +133,7 @@ static void apply_volume(int volume)
  * (the BLE host at a disconnect); the next read applies it (dirty). */
 static volatile int s_mic_gain_override = -1;
 static volatile bool s_mic_gain_dirty;
+static volatile bool s_mic_exclusive;
 
 int muse_audio_mic_gain(void)
 {
@@ -282,6 +285,7 @@ esp_err_t muse_audio_init(int volume, int mic_gain_db)
         if (err == ESP_OK) err = muse_board->mic_power(true);
         if (err != ESP_OK) return err;
         s_open = true;
+        s_want_open = true;
     } else {
         /* A board-switched supply goes off again on any failure: nothing will
          * open the codecs, and the setters skip them while closed. */
@@ -342,6 +346,12 @@ static void open_locked(void)
 void muse_audio_power(bool on)
 {
     LOCK();
+    if (!on && s_mic_exclusive) {
+        /* Exclusive mic hold (e.g. Guitar Tuner) keeps the PDM channel open. */
+        unlock();
+        return;
+    }
+    s_want_open = on;   /* resting: no read or write opens them again */
     if (muse_board->mic_init) {
         if (on != s_open && muse_board->mic_power(on) == ESP_OK) s_open = on;
         unlock();
@@ -351,7 +361,6 @@ void muse_audio_power(bool on)
         unlock();
         return;
     }
-    s_want_open = on;   /* resting: no read or write opens them again */
     if (on == s_open) {
         unlock();
         return;
@@ -388,18 +397,27 @@ void muse_audio_power(bool on)
  */
 static bool ensure_open(void)
 {
-    if (s_open || muse_board->mic_init) {
+    if (s_open) {
         return true;
     }
-    if (!s_want_open || esp_timer_get_time() < s_retry_us) {
+    const bool want = s_want_open || (s_mic_gain_override >= 0);
+    if (!want || esp_timer_get_time() < s_retry_us) {
         return false;
     }
     if (!lock_within(5000, __func__)) {
         return false;
     }
-    if (!s_open && s_want_open && s_spk) {
-        s_retry_us = esp_timer_get_time() + 1000 * 1000;
-        open_locked();
+    if (!s_open && (s_want_open || s_mic_gain_override >= 0)) {
+        if (muse_board->mic_init) {
+            if (muse_board->mic_power(true) == ESP_OK) {
+                s_open = true;
+            } else {
+                s_retry_us = esp_timer_get_time() + 1000 * 1000;
+            }
+        } else if (s_spk) {
+            s_retry_us = esp_timer_get_time() + 1000 * 1000;
+            open_locked();
+        }
     }
     bool open = s_open;
     unlock();
@@ -438,6 +456,14 @@ void muse_audio_mic_gain_override(int db)
 {
     s_mic_gain_override = db < 0 ? -1 : (db > MUSE_MIC_GAIN_MAX ? MUSE_MIC_GAIN_MAX : db);
     s_mic_gain_dirty = true;
+}
+
+void muse_audio_set_mic_exclusive(bool exclusive)
+{
+    s_mic_exclusive = exclusive;
+    if (muse_voice_set_mic_paused) {
+        muse_voice_set_mic_paused(exclusive);
+    }
 }
 
 /* A gain muse_audio_mic_gain_override changed reaches the codec at the next

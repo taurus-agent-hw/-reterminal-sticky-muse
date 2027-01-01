@@ -7,6 +7,7 @@
  */
 
 #include "../muse_eink_priv.h"
+#include "../muse_sticky_push.h"
 #include "sticky_bopomofo_glyphs.h"
 #include "sticky_keyboard.h"
 #include "sticky_perf_engine.h"
@@ -93,23 +94,59 @@ inline void draw_vec_plus(freeink::ui::DisplayTarget *t, int cx, int cy, int r =
 
 inline size_t utf8_next(const char *s, uint32_t *cp)
 {
+    if (!s || !cp) return 0;
     const unsigned char c = (unsigned char)s[0];
+    if (c == 0) { *cp = 0; return 0; }
     if (c < 0x80u) { *cp = c; return 1; }
-    if ((c & 0xE0u) == 0xC0u && s[1]) {
-        *cp = ((uint32_t)(c & 0x1Fu) << 6) | (uint32_t)(s[1] & 0x3Fu);
+    if ((c & 0xE0u) == 0xC0u && s[1] && (((unsigned char)s[1] & 0xC0u) == 0x80u)) {
+        *cp = ((uint32_t)(c & 0x1Fu) << 6) | (uint32_t)((unsigned char)s[1] & 0x3Fu);
         return 2;
     }
-    if ((c & 0xF0u) == 0xE0u && s[1] && s[2]) {
-        *cp = ((uint32_t)(c & 0x0Fu) << 12) | ((uint32_t)(s[1] & 0x3Fu) << 6) | (uint32_t)(s[2] & 0x3Fu);
+    if ((c & 0xF0u) == 0xE0u && s[1] && s[2] &&
+        (((unsigned char)s[1] & 0xC0u) == 0x80u) && (((unsigned char)s[2] & 0xC0u) == 0x80u)) {
+        *cp = ((uint32_t)(c & 0x0Fu) << 12) | ((uint32_t)((unsigned char)s[1] & 0x3Fu) << 6) |
+              (uint32_t)((unsigned char)s[2] & 0x3Fu);
         return 3;
     }
-    if ((c & 0xF8u) == 0xF0u && s[1] && s[2] && s[3]) {
-        *cp = ((uint32_t)(c & 0x07u) << 18) | ((uint32_t)(s[1] & 0x3Fu) << 12) |
-              ((uint32_t)(s[2] & 0x3Fu) << 6) | (uint32_t)(s[3] & 0x3Fu);
+    if ((c & 0xF8u) == 0xF0u && s[1] && s[2] && s[3] &&
+        (((unsigned char)s[1] & 0xC0u) == 0x80u) && (((unsigned char)s[2] & 0xC0u) == 0x80u) &&
+        (((unsigned char)s[3] & 0xC0u) == 0x80u)) {
+        *cp = ((uint32_t)(c & 0x07u) << 18) | ((uint32_t)((unsigned char)s[1] & 0x3Fu) << 12) |
+              ((uint32_t)((unsigned char)s[2] & 0x3Fu) << 6) | (uint32_t)((unsigned char)s[3] & 0x3Fu);
         return 4;
     }
     *cp = c;
     return 1;
+}
+
+inline size_t copy_utf8_safe_kbd(char *dst, size_t cap, const char *src)
+{
+    if (!dst || cap == 0) return 0;
+    if (!src) { dst[0] = '\0'; return 0; }
+    const size_t max_b = cap - 1;
+    size_t i = 0;
+    while (i < max_b && src[i] != '\0') {
+        const unsigned char c = (unsigned char)src[i];
+        size_t clen = 1;
+        if ((c & 0x80u) == 0x00u) clen = 1;
+        else if ((c & 0xE0u) == 0xC0u) clen = 2;
+        else if ((c & 0xF0u) == 0xE0u) clen = 3;
+        else if ((c & 0xF8u) == 0xF0u) clen = 4;
+        else break;  /* reject invalid leading/continuation byte */
+        if (i + clen > max_b) break;
+        bool valid_cont = true;
+        for (size_t k = 1; k < clen; ++k) {
+            if (((unsigned char)src[i + k] & 0xC0u) != 0x80u) {
+                valid_cont = false;
+                break;
+            }
+        }
+        if (!valid_cont) break;
+        for (size_t k = 0; k < clen; ++k) dst[i + k] = src[i + k];
+        i += clen;
+    }
+    dst[i] = '\0';
+    return i;
 }
 
 inline char bopomofo_cp_to_daqian(uint32_t cp)
@@ -251,11 +288,11 @@ public:
               const char *const *chips, int chip_count,
               ConfirmCb on_confirm, void *user_ctx)
     {
-        snprintf(title_, sizeof(title_), "%s", title ? title : "輸入文字");
-        max_bytes_ = (max_bytes > 0 && max_bytes < 512) ? max_bytes : 128;
+        copy_utf8_safe_kbd(title_, sizeof(title_), title ? title : "輸入文字");
+        max_bytes_ = std::min<size_t>(max_bytes ? max_bytes : 128u, 511u);
         chip_count_ = (chips && chip_count > 0) ? (chip_count > 6 ? 6 : chip_count) : 0;
         for (int i = 0; i < chip_count_; ++i) {
-            snprintf(chips_[i], sizeof(chips_[i]), "%s", chips[i] ? chips[i] : "");
+            copy_utf8_safe_kbd(chips_[i], sizeof(chips_[i]), chips[i] ? chips[i] : "");
         }
         on_confirm_ = on_confirm;
         user_ctx_ = user_ctx;
@@ -269,15 +306,17 @@ public:
             shared_dict.loadFromL2Flash();
         }
         {
+            bool got_mru = false;
+            bool got_ctx = false;
             char *buf = static_cast<char *>(heap_caps_calloc(1, 2048, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
             if (!buf) buf = static_cast<char *>(calloc(1, 2048));
             if (buf) {
-                bool got_ctx = false;
                 nvs_handle_t nh = 0;
                 if (nvs_open("taurus_ime", NVS_READONLY, &nh) == ESP_OK) {
                     size_t len = 2048;
                     if (nvs_get_str(nh, "mru_v2", buf, &len) == ESP_OK && buf[0]) {
                         kbd_.importMru(buf);
+                        got_mru = true;
                     }
                     buf[0] = '\0';
                     len = 2048;
@@ -291,15 +330,21 @@ public:
                     size_t len = 2048;
                     if (nvs_get_str(nh, "ctx_v1", buf, &len) == ESP_OK && buf[0]) {
                         learner_.importCsv(buf);
+                        got_ctx = true;
                     }
                     nvs_close(nh);
                 }
                 heap_caps_free(buf);
             }
+            if (!got_mru) kbd_.importMru("");
+            if (!got_ctx) learner_.importCsv("");
         }
 
         kbd_.setOrientation((int16_t)g_w, (int16_t)g_h);
         kbd_.setAllowHandwriting(false);
+        kbd_.setGlyphFilter(font_has_glyph);
+        kbd_.setFuzzyToneEnabled(sticky_settings_kb_fuzzy_tone());
+        kbd_.setCandidateCount(sticky_settings_kb_cand_count());
         kbd_.setDict(shared_dict.isLoadedFromBinary() ? &shared_dict : nullptr);
         kbd_.setViterbiIme(shared_ime.isLoaded() ? &shared_ime : nullptr);
         kbd_.setPhraseStores(nullptr, &learner_);
@@ -390,8 +435,34 @@ public:
         ModalUiAdapter ui{t};
         const int max_vis_w = clr_x - 32;
         const char *vis = composed;
-        while (*vis && ui.measureMixedWidth(vis, true) > max_vis_w) {
-            do { ++vis; } while (((unsigned char)*vis & 0xC0u) == 0x80u);
+        /* O(N) tail-fit: scan backwards from end over UTF-8 codepoints (unbounded length) */
+        {
+            const size_t total_len = strlen(composed);
+            const char *cur = composed + total_len;
+            int total_w = 0;
+            while (cur > composed) {
+                const char *prev = cur - 1;
+                while (prev > composed && (static_cast<unsigned char>(*prev) & 0xC0u) == 0x80u) {
+                    --prev;
+                }
+                uint32_t cp = 0;
+                size_t cn = utf8_next(prev, &cp);
+                if (prev + cn != cur) cn = static_cast<size_t>(cur - prev);
+                int gw = 0;
+                if (bopomofo_cp_to_daqian(cp) != 0) {
+                    gw = 19;
+                } else {
+                    char tmp[8] = {};
+                    size_t copy_n = (cn < sizeof(tmp) - 1) ? cn : (sizeof(tmp) - 1);
+                    memcpy(tmp, prev, copy_n);
+                    gw = text_width(FONT_M20, tmp);
+                }
+                if (total_w + gw > max_vis_w && cur < composed + total_len) break;
+                total_w += gw;
+                cur = prev;
+                if (total_w >= max_vis_w) break;
+            }
+            vis = cur;
         }
         const int text_y = input_y + (input_h - 28) / 2;
         ui.drawText(22, text_y, true, sticky_ui_theme::G3, vis);
@@ -599,14 +670,12 @@ public:
 private:
     void enforce_max_bytes()
     {
-        for (int guard = 0; guard < 32; ++guard) {
-            const char *cur = kbd_.text();
-            if (!cur || strlen(cur) <= max_bytes_) break;
-            size_t prev_len = strlen(cur);
-            kbd_.pressBackspace();
-            const char *after = kbd_.text();
-            if (!after || strlen(after) >= prev_len) break;
-        }
+        const char *cur = kbd_.text();
+        if (!cur || strlen(cur) <= max_bytes_) return;
+        char clamped[512] = {};
+        size_t cap = std::min<size_t>(max_bytes_ + 1u, sizeof(clamped));
+        copy_utf8_safe_kbd(clamped, cap, cur);
+        kbd_.setText(clamped);
     }
 
     void commit_and_close()
@@ -616,18 +685,10 @@ private:
         }
         char final_buf[512] = {};
         const char *raw = kbd_.text() ? kbd_.text() : "";
-        size_t cap = sizeof(final_buf) - 1;
-        if (max_bytes_ < cap) cap = max_bytes_;
-        size_t safe_len = strlen(raw);
-        if (safe_len > cap) {
-            safe_len = cap;
-            while (safe_len > 0 && ((unsigned char)raw[safe_len] & 0xC0u) == 0x80u) {
-                --safe_len;
-            }
-        }
-        memcpy(final_buf, raw, safe_len);
-        final_buf[safe_len] = '\0';
-        if (final_buf[0]) {
+        size_t cap = sizeof(final_buf);
+        if (max_bytes_ + 1 < cap) cap = max_bytes_ + 1;
+        copy_utf8_safe_kbd(final_buf, cap, raw);
+        if (final_buf[0] && sticky_settings_kb_learning()) {
             learner_.learnSentMessage(final_buf);
             nvs_handle_t nh = 0;
             if (nvs_open("taurus_ime", NVS_READWRITE, &nh) == ESP_OK) {
@@ -635,8 +696,10 @@ private:
                 if (!buf) buf = static_cast<char *>(calloc(1, 2048));
                 if (buf) {
                     if (kbd_.exportMru(buf, 2048) > 0) nvs_set_str(nh, "mru_v2", buf);
+                    else nvs_erase_key(nh, "mru_v2");
                     buf[0] = '\0';
                     if (learner_.exportCsv(buf, 2048) > 0) nvs_set_str(nh, "ctx_v1", buf);
+                    else nvs_erase_key(nh, "ctx_v1");
                     nvs_commit(nh);
                     heap_caps_free(buf);
                 }

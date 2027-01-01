@@ -12,5 +12,6 @@ bool stocks_is_open(void);
 void stocks_screen(Screen &screen);
 bool stocks_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_us);
 bool stocks_tick(void);
+bool stocks_has_finnhub_key(void);
 
 }  // namespace muse_eink

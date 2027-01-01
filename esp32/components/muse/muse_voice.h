@@ -135,3 +135,6 @@ char muse_voice_task_state(void);
 /* Since the voice task's last sign of life (a place in its loop, a mic read,
  * a speaker write, a delay or a rest slice), in ms; 0 before it starts. */
 uint32_t muse_voice_quiet_ms(void);
+/* Pause voice_task's idle mic polling while another tool (e.g. Guitar Tuner)
+ * holds exclusive PDM capture, and prevent resting power-down during capture. */
+void muse_voice_set_mic_paused(bool paused);

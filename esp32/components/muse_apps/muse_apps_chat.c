@@ -1360,9 +1360,13 @@ int32_t gadget_chat_send(wasm_exec_env_t env, const char *text)
     /* The gadget's node first, at the top level: a gadget's chat turn names
      * its node, never chat_context, which the VM refuses (muse_chat_priv.h). */
     o += muse_chat_node_field(o, MUSE_CHAT_NODE_MAX + 16, muse_chat_node_id());
-    o += sprintf(o, "\"message\":\"");
+    static const char kMsgKey[] = "\"message\":\"";
+    memcpy(o, kMsgKey, sizeof(kMsgKey) - 1);
+    o += sizeof(kMsgKey) - 1;
     o += muse_apps_vm_json_escape(o, message, (size_t)len);
-    o += sprintf(o, "\",\"output_modality\":\"text\"}");
+    static const char kMsgEnd[] = "\",\"output_modality\":\"text\"}";
+    memcpy(o, kMsgEnd, sizeof(kMsgEnd) - 1);
+    o += sizeof(kMsgEnd) - 1;
     j->len = (size_t)(o - j->body);
     heap_caps_free(message);
     int32_t op = muse_apps_op_begin(env, NULL, 0);

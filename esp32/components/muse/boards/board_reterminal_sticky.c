@@ -45,6 +45,7 @@ static muse_gpio_button_t s_ai, s_up, s_down;
 static i2c_master_bus_handle_t s_sensor_bus, s_touch_bus;
 static i2c_master_dev_handle_t s_gauge;
 static esp_lcd_touch_handle_t s_touch;
+static esp_lcd_panel_io_handle_t s_touch_io;
 static SemaphoreHandle_t s_touch_lock;
 static volatile bool s_touch_suspended;
 static uint8_t s_touch_addr = 0x5d;
@@ -52,9 +53,12 @@ static i2s_chan_handle_t s_mic;
 #if CONFIG_MUSE_STICKY_SD
 static sdmmc_card_t *s_card;
 static SemaphoreHandle_t s_sd_lock;
+static volatile bool s_sd_sleeping;
 #endif
 static bool s_was_pressed, s_mic_on;
 static int64_t s_gauge_log_us;
+static int64_t s_gauge_fail_since_us;
+static uint32_t s_gauge_fail_retries;
 
 static esp_err_t gauge_connect(void)
 {
@@ -82,7 +86,12 @@ static esp_err_t sd_bus_init(void)
         .quadhd_io_num = -1,
         .max_transfer_sz = 4096,
     };
-    return spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO);
+    esp_err_t err = spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO);
+    if (err == ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "SPI2 bus already initialized; reusing shared bus");
+        return ESP_OK;
+    }
+    return err;
 }
 
 static void sd_task(void *arg);
@@ -177,7 +186,11 @@ static esp_err_t touch_start(void)
     s_touch_addr = addr;
     esp_lcd_panel_io_i2c_config_t io_cfg = ESP_LCD_TOUCH_IO_I2C_GT911_CONFIG();
     io_cfg.dev_addr = addr;
-    esp_lcd_panel_io_handle_t io;
+    if (s_touch_io) {
+        esp_lcd_panel_io_del(s_touch_io);
+        s_touch_io = NULL;
+    }
+    esp_lcd_panel_io_handle_t io = NULL;
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_i2c(s_touch_bus, &io_cfg, &io), TAG, "GT911 I2C");
     esp_lcd_touch_io_gt911_config_t gt = {.dev_addr = addr};
     const esp_lcd_touch_config_t tp = {
@@ -188,7 +201,13 @@ static esp_err_t touch_start(void)
         .levels = {.reset = 0, .interrupt = 0},
         .driver_data = &gt,
     };
-    return esp_lcd_touch_new_i2c_gt911(io, &tp, &s_touch);
+    esp_err_t terr = esp_lcd_touch_new_i2c_gt911(io, &tp, &s_touch);
+    if (terr != ESP_OK) {
+        esp_lcd_panel_io_del(io);
+        return terr;
+    }
+    s_touch_io = io;
+    return ESP_OK;
 }
 
 /* The digitizer counts rows from the bottom. */
@@ -196,6 +215,8 @@ static uint16_t sticky_touch_y(uint16_t raw)
 {
     return raw < SCREEN_H ? SCREEN_H - 1 - raw : 0;
 }
+
+extern bool muse_eink_is_touch_active(void) __attribute__((weak));
 
 static bool touch_read(int16_t *x, int16_t *y)
 {
@@ -206,20 +227,28 @@ static bool touch_read(int16_t *x, int16_t *y)
     if (s_touch_lock && xSemaphoreTake(s_touch_lock, 0) != pdTRUE) {
         return false;
     }
+    if (s_touch_suspended) {
+        s_was_pressed = false;
+        if (s_touch_lock) xSemaphoreGive(s_touch_lock);
+        return false;
+    }
     esp_lcd_touch_point_data_t point;
     uint8_t count = 0;
-    bool ok = s_touch && !s_touch_suspended &&
+    bool ok = s_touch &&
               esp_lcd_touch_read_data(s_touch) == ESP_OK &&
               esp_lcd_touch_get_data(s_touch, &point, &count, 1) == ESP_OK && count;
-    if (s_touch_lock) xSemaphoreGive(s_touch_lock);
     if (!ok) {
         s_was_pressed = false;
+        if (s_touch_lock) xSemaphoreGive(s_touch_lock);
         return false;
     }
     *x = point.x < SCREEN_W ? point.x : SCREEN_W - 1;
     *y = sticky_touch_y(point.y);
-    if (!s_was_pressed && muse_link_state() == MUSE_LINK_CONFIRM) muse_link_talk_press();
+    const bool ui_active = (!muse_eink_is_touch_active || muse_eink_is_touch_active());
+    bool trigger_confirm = (!s_was_pressed && ui_active && muse_link_state() == MUSE_LINK_CONFIRM);
     s_was_pressed = true;
+    if (s_touch_lock) xSemaphoreGive(s_touch_lock);
+    if (trigger_confirm) muse_link_talk_press();
     return true;
 }
 
@@ -227,7 +256,14 @@ static bool touch_read(int16_t *x, int16_t *y)
  * so every screen and tool shares the exact same hardware reset timing. */
 void sticky_touch_power_suspend(void)
 {
-    if (s_touch_lock) xSemaphoreTake(s_touch_lock, pdMS_TO_TICKS(100));
+    bool locked = false;
+    if (s_touch_lock) {
+        locked = (xSemaphoreTake(s_touch_lock, pdMS_TO_TICKS(150)) == pdTRUE);
+        if (!locked) {
+            ESP_LOGW(TAG, "touch suspend: lock busy, skipping rail cut");
+            return;
+        }
+    }
     s_touch_suspended = true;
     s_was_pressed = false;
     /* Drive INT/RST low before cutting rail to prevent back-powering GT911. */
@@ -239,12 +275,19 @@ void sticky_touch_power_suspend(void)
     gpio_set_level(GPIO_NUM_21, 0);
     gpio_set_level(GPIO_NUM_41, 0);
     gpio_set_level(GPIO_NUM_42, 0);
-    if (s_touch_lock) xSemaphoreGive(s_touch_lock);
+    if (locked) xSemaphoreGive(s_touch_lock);
 }
 
 void sticky_touch_power_resume(void)
 {
-    if (s_touch_lock) xSemaphoreTake(s_touch_lock, pdMS_TO_TICKS(400));
+    bool locked = false;
+    if (s_touch_lock) {
+        locked = (xSemaphoreTake(s_touch_lock, pdMS_TO_TICKS(400)) == pdTRUE);
+        if (!locked) {
+            ESP_LOGW(TAG, "touch resume: lock busy, aborting re-init");
+            return;
+        }
+    }
     s_was_pressed = false;
     gpio_set_level(GPIO_NUM_42, 1);
     vTaskDelay(pdMS_TO_TICKS(20));
@@ -272,6 +315,10 @@ void sticky_touch_power_resume(void)
                     esp_lcd_touch_del(s_touch);
                     s_touch = NULL;
                 }
+                if (s_touch_io) {
+                    esp_lcd_panel_io_del(s_touch_io);
+                    s_touch_io = NULL;
+                }
                 esp_lcd_panel_io_i2c_config_t io_cfg = ESP_LCD_TOUCH_IO_I2C_GT911_CONFIG();
                 io_cfg.dev_addr = s_touch_addr;
                 esp_lcd_panel_io_handle_t io = NULL;
@@ -285,7 +332,10 @@ void sticky_touch_power_resume(void)
                         .levels = {.reset = 0, .interrupt = 0},
                         .driver_data = &gt,
                     };
-                    if (esp_lcd_touch_new_i2c_gt911(io, &tp, &s_touch) != ESP_OK) {
+                    if (esp_lcd_touch_new_i2c_gt911(io, &tp, &s_touch) == ESP_OK) {
+                        s_touch_io = io;
+                    } else {
+                        esp_lcd_panel_io_del(io);
                         ESP_LOGW(TAG, "GT911 wake re-init failed");
                     }
                 }
@@ -300,7 +350,7 @@ void sticky_touch_power_resume(void)
         }
     }
     s_touch_suspended = false;
-    if (s_touch_lock) xSemaphoreGive(s_touch_lock);
+    if (locked) xSemaphoreGive(s_touch_lock);
 }
 
 #if CONFIG_MUSE_STICKY_SD
@@ -309,7 +359,12 @@ static void sd_task(void *arg)
     (void)arg;
     int64_t retry_at = 0;
     for (;;) {
-        xSemaphoreTake(s_sd_lock, portMAX_DELAY);
+        if (xSemaphoreTake(s_sd_lock, portMAX_DELAY) != pdTRUE) continue;
+        if (s_sd_sleeping) {
+            xSemaphoreGive(s_sd_lock);
+            vTaskDelay(pdMS_TO_TICKS(500));
+            continue;
+        }
         bool inserted = !gpio_get_level(GPIO_NUM_11);
         if (!inserted && s_card) {
             esp_vfs_fat_sdcard_unmount("/sdcard", s_card);
@@ -401,15 +456,38 @@ static esp_err_t gauge_read(uint8_t reg, uint16_t *value)
     esp_err_t err = i2c_master_transmit_receive(s_gauge, &reg, 1, data, sizeof(data), 100);
     if (err != ESP_OK) {
         int64_t now = esp_timer_get_time();
+        if (!s_gauge_fail_since_us) s_gauge_fail_since_us = now;
+        s_gauge_fail_retries++;
         if (!s_gauge_log_us || now - s_gauge_log_us > 60000000) {
-            ESP_LOGW(TAG, "BQ27220 reg 0x%02x: %s (SDA=%d SCL=%d)", reg,
-                     esp_err_to_name(err), gpio_get_level(GPIO_NUM_1), gpio_get_level(GPIO_NUM_0));
+            ESP_LOGW(TAG, "BQ27220 reg 0x%02x: %s (retries=%lu SDA=%d SCL=%d)", reg,
+                     esp_err_to_name(err), (unsigned long)s_gauge_fail_retries,
+                     gpio_get_level(GPIO_NUM_1), gpio_get_level(GPIO_NUM_0));
             s_gauge_log_us = now;
         }
         return err;
     }
     *value = (uint16_t)data[0] | (uint16_t)data[1] << 8;
     return ESP_OK;
+}
+
+extern void muse_sd_worker_quiesce(uint32_t timeout_ms);
+
+void sticky_sd_prepare_sleep(void)
+{
+#if CONFIG_MUSE_STICKY_SD
+    muse_sd_worker_quiesce(500);
+    bool locked = false;
+    if (s_sd_lock) {
+        locked = (xSemaphoreTake(s_sd_lock, pdMS_TO_TICKS(1000)) == pdTRUE);
+    }
+    s_sd_sleeping = true;
+    if (s_card) {
+        esp_vfs_fat_sdcard_unmount("/sdcard", s_card);
+        s_card = NULL;
+        ESP_LOGI(TAG, "SD card unmounted for deep sleep");
+    }
+    if (locked && s_sd_lock) xSemaphoreGive(s_sd_lock);
+#endif
 }
 
 static esp_err_t read_power(muse_power_t *out)
@@ -423,18 +501,20 @@ static esp_err_t read_power(muse_power_t *out)
     out->battery_mv = 0;
     out->charging = false;
     out->charge_done = false;
-    if (!sticky_sensor_bus_lock(150)) {
-        if (s_soc_out >= 0 && s_prev_usb == out->usb) {
+    out->has_temp = false;
+    out->temp_c = 0;
+    if (!sticky_sensor_bus_lock(200)) {
+        if (s_soc_out >= 0) {
             out->battery_pct = s_soc_out;
             out->battery_mv = s_mv_out;
         }
         return ESP_OK;
     }
     bool ok = (s_gauge || gauge_connect() == ESP_OK);
-    uint16_t mv = 0, soc = 0, current = 0, status = 0;
-    bool got_mv = false, got_soc = false, got_cur = false, got_status = false;
+    uint16_t mv = 0, soc = 0, current = 0, status = 0, temp_dk = 0;
+    bool got_mv = false, got_soc = false, got_cur = false, got_status = false, got_temp = false;
     if (ok) {
-        for (int attempt = 0; attempt < 2; attempt++) {
+        for (int attempt = 0; attempt < 3; attempt++) {
             if (!got_mv && gauge_read(STICKY_BQ27220_REG_VOLTAGE, &mv) == ESP_OK &&
                 sticky_bq27220_valid_mv(mv)) {
                 got_mv = true;
@@ -449,11 +529,20 @@ static esp_err_t read_power(muse_power_t *out)
             if (!got_status && gauge_read(STICKY_BQ27220_REG_BATT_STATUS, &status) == ESP_OK) {
                 got_status = true;
             }
-            if (got_soc && got_mv && got_cur && got_status) break;
-            vTaskDelay(pdMS_TO_TICKS(5));
+            if (!got_temp && gauge_read(STICKY_BQ27220_REG_TEMP, &temp_dk) == ESP_OK &&
+                sticky_bq27220_valid_temp_dk(temp_dk)) {
+                got_temp = true;
+            }
+            if (got_soc && got_mv && got_cur && got_status && got_temp) break;
+            vTaskDelay(pdMS_TO_TICKS(8));
         }
     }
     sticky_sensor_bus_unlock();
+    if (got_temp) {
+        int32_t ck = (int32_t)temp_dk * 10 - 27315;
+        out->has_temp = true;
+        out->temp_c = (int)((ck + (ck >= 0 ? 50 : -50)) / 100);
+    }
     if (!got_soc) {
         int fb_soc = -1;
         if (sticky_bq27220_read_pct(&fb_soc) && fb_soc >= 0 && fb_soc <= 100) {
@@ -462,17 +551,23 @@ static esp_err_t read_power(muse_power_t *out)
         }
     }
     if (!got_soc) {
-        if (s_soc_out >= 0 && s_prev_usb == out->usb) {
+        /* Preserve last valid SOC even across USB plug/unplug transient I2C NACKs so UI never drops to -1%. */
+        if (s_soc_out >= 0) {
             out->battery_pct = s_soc_out;
-            out->battery_mv = s_mv_out;
+            out->battery_mv = got_mv ? mv : s_mv_out;
+            if (got_mv) s_mv_out = mv;
         } else if (got_mv) {
             s_mv_out = mv;
             out->battery_mv = mv;
         }
         return ESP_OK;
     }
-    if (s_gauge_log_us) {
-        ESP_LOGI(TAG, "BQ27220 reads recovered");
+    if (s_gauge_fail_since_us) {
+        int64_t down_ms = (esp_timer_get_time() - s_gauge_fail_since_us) / 1000LL;
+        ESP_LOGI(TAG, "BQ27220 reads recovered after %lld ms (%lu retries, soc=%u%% usb=%d)",
+                 (long long)down_ms, (unsigned long)s_gauge_fail_retries, (unsigned)soc, (int)out->usb);
+        s_gauge_fail_since_us = 0;
+        s_gauge_fail_retries = 0;
         s_gauge_log_us = 0;
     }
     if (got_mv) {
@@ -518,13 +613,13 @@ static esp_err_t power_off(void)
 {
     if (gpio_get_level(GPIO_NUM_9)) return ESP_ERR_NOT_SUPPORTED;
 #if CONFIG_MUSE_STICKY_SD
+    bool sd_locked = false;
     if (s_sd_lock) {
-        xSemaphoreTake(s_sd_lock, portMAX_DELAY);
-        if (s_card) {
-            esp_vfs_fat_sdcard_unmount("/sdcard", s_card);
-            s_card = NULL;
-        }
-        xSemaphoreGive(s_sd_lock);
+        sd_locked = (xSemaphoreTake(s_sd_lock, pdMS_TO_TICKS(1000)) == pdTRUE);
+    }
+    if (s_card) {
+        esp_vfs_fat_sdcard_unmount("/sdcard", s_card);
+        s_card = NULL;
     }
 #endif
     gpio_hold_dis(GPIO_NUM_45);
@@ -535,6 +630,9 @@ static esp_err_t power_off(void)
     esp_rom_delay_us(10);
     gpio_set_level(GPIO_NUM_46, 0);
     vTaskDelay(pdMS_TO_TICKS(500));
+#if CONFIG_MUSE_STICKY_SD
+    if (sd_locked && s_sd_lock) xSemaphoreGive(s_sd_lock);
+#endif
     return ESP_FAIL;
 }
 

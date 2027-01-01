@@ -33,6 +33,21 @@
 #include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+
+/* Helper: write non-empty string or erase key (tolerating NOT_FOUND), commit, and close. */
+static const char *sdk_nvs_write_opt_str(const char *ns, const char *key,
+                                         const char *val, size_t len)
+{
+    nvs_handle_t h = 0;
+    const char *res = "error storage";
+    if (nvs_open(ns, NVS_READWRITE, &h) == ESP_OK) {
+        esp_err_t err = len ? nvs_set_str(h, key, val) : nvs_erase_key(h, key);
+        if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
+        if (err == ESP_OK && nvs_commit(h) == ESP_OK) res = "ok";
+        nvs_close(h);
+    }
+    return res;
+}
 #include "sdkconfig.h"
 #include "soc/soc_caps.h"
 
@@ -215,14 +230,7 @@ static bool env_provisioning_command(const char *line) {
         }
         const char *res = "error invalid";
         if (clean) {
-            nvs_handle_t h = 0;
-            res = "error storage";
-            if (nvs_open("taurus_ime", NVS_READWRITE, &h) == ESP_OK) {
-                esp_err_t err = ulen ? nvs_set_str(h, "hw_url", url) : nvs_erase_key(h, "hw_url");
-                if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
-                if (err == ESP_OK && nvs_commit(h) == ESP_OK) res = "ok";
-                nvs_close(h);
-            }
+            res = sdk_nvs_write_opt_str("taurus_ime", "hw_url", url, ulen);
         }
         printf("@hw_url %s\n", res);
         fflush(stdout);
@@ -238,14 +246,7 @@ static bool env_provisioning_command(const char *line) {
         }
         const char *res = "error invalid";
         if (clean) {
-            nvs_handle_t h = 0;
-            res = "error storage";
-            if (nvs_open("sticky_stk", NVS_READWRITE, &h) == ESP_OK) {
-                esp_err_t err = klen ? nvs_set_str(h, "finnhub_key", kv) : nvs_erase_key(h, "finnhub_key");
-                if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
-                if (err == ESP_OK && nvs_commit(h) == ESP_OK) res = "ok";
-                nvs_close(h);
-            }
+            res = sdk_nvs_write_opt_str("sticky_stk", "finnhub_key", kv, klen);
         }
         printf("@finnhub_key %s\n", res);
         fflush(stdout);
@@ -268,15 +269,8 @@ static bool env_provisioning_command(const char *line) {
         }
         const char *res = "error invalid";
         if (clean) {
-            nvs_handle_t h = 0;
-            res = "error storage";
-            if (nvs_open("sticky_ha", NVS_READWRITE, &h) == ESP_OK) {
-                const char *nkey = is_url ? "ha_url" : "ha_token";
-                esp_err_t err = klen ? nvs_set_str(h, nkey, kv) : nvs_erase_key(h, nkey);
-                if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
-                if (err == ESP_OK && nvs_commit(h) == ESP_OK) res = "ok";
-                nvs_close(h);
-            }
+            const char *nkey = is_url ? "ha_url" : "ha_token";
+            res = sdk_nvs_write_opt_str("sticky_ha", nkey, kv, klen);
         }
         printf("@%s %s\n", is_url ? "ha_url" : "ha_token", res);
         fflush(stdout);
@@ -303,15 +297,8 @@ static bool env_provisioning_command(const char *line) {
         }
         const char *res = "error invalid";
         if (clean) {
-            nvs_handle_t h = 0;
-            res = "error storage";
-            if (nvs_open("sticky_ha", NVS_READWRITE, &h) == ESP_OK) {
-                char nkey[4] = {is_ent ? 'e' : 'l', (char)('0' + idx), '\0', '\0'};
-                esp_err_t err = klen ? nvs_set_str(h, nkey, kv) : nvs_erase_key(h, nkey);
-                if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
-                if (err == ESP_OK && nvs_commit(h) == ESP_OK) res = "ok";
-                nvs_close(h);
-            }
+            char nkey[4] = {is_ent ? 'e' : 'l', (char)('0' + idx), '\0', '\0'};
+            res = sdk_nvs_write_opt_str("sticky_ha", nkey, kv, klen);
         }
         printf("@ha_%c%d %s\n", is_ent ? 'e' : 'l', idx, res);
         fflush(stdout);
@@ -347,16 +334,12 @@ static bool env_provisioning_command(const char *line) {
             }
             cJSON_AddBoolToObject(st, "finnhub_configured", fh_ok);
             bool ha_ok = false;
+            cJSON *ha_slots = cJSON_CreateArray();
             if (nvs_open("sticky_ha", NVS_READONLY, &nh) == ESP_OK) {
                 size_t ul = 0, tl = 0;
                 if (nvs_get_str(nh, "ha_url", NULL, &ul) == ESP_OK && ul > 1 &&
                     nvs_get_str(nh, "ha_token", NULL, &tl) == ESP_OK && tl > 1) ha_ok = true;
-                nvs_close(nh);
-            }
-            cJSON_AddBoolToObject(st, "ha_configured", ha_ok);
-            cJSON *ha_slots = cJSON_CreateArray();
-            if (ha_slots) {
-                if (nvs_open("sticky_ha", NVS_READONLY, &nh) == ESP_OK) {
+                if (ha_slots) {
                     for (int i = 0; i < 8; i++) {
                         char ek[4] = {'e', (char)('0' + i), '\0', '\0'};
                         char lk[4] = {'l', (char)('0' + i), '\0', '\0'};
@@ -374,8 +357,11 @@ static bool env_provisioning_command(const char *line) {
                             }
                         }
                     }
-                    nvs_close(nh);
                 }
+                nvs_close(nh);
+            }
+            cJSON_AddBoolToObject(st, "ha_configured", ha_ok);
+            if (ha_slots) {
                 cJSON_AddItemToObject(st, "ha_slots", ha_slots);
             }
             char *txt = cJSON_PrintUnformatted(st);

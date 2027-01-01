@@ -59,11 +59,16 @@ void sticky_ds_clock_save_snap(const sticky_clock_snap_t *snap, uint16_t ticks_s
 void sticky_ds_weather_set(const char *summary);
 bool sticky_ds_weather_get(char *out, size_t cap);
 
-/* Enter hardware-safe reTerminal Sticky Deep Sleep until next minute boundary
- * or any side button press (AI=GPIO4, Up=GPIO5, Down=GPIO6). Does not return. */
+/* Enter hardware-safe reTerminal Sticky Deep Sleep until next wake boundary
+ * or any side button press (AI=GPIO4, Up=GPIO5, Down=GPIO6), or USB plug-in (GPIO9).
+ * Returns false (aborting sleep) if USB VBUS is already present; otherwise does not return. */
+bool sticky_enter_deep_sleep_clock_ex(int16_t offset_min, bool is_24h, bool pause_charge,
+                                      const sticky_clock_snap_t *snap, uint16_t ticks_since_clean,
+                                      int current_sec, int force_sleep_sec);
 void sticky_enter_deep_sleep_clock(int16_t offset_min, bool is_24h, bool pause_charge,
                                    const sticky_clock_snap_t *snap, uint16_t ticks_since_clean,
                                    int current_sec);
+void sticky_sd_prepare_sleep(void);
 
 /* Fast Deep-Sleep Clock tick handler (implemented in muse_eink_ui.cpp).
  * Returns true if it handled a timer wake and re-entered deep sleep (never returns),
@@ -72,13 +77,21 @@ bool muse_eink_sticky_ds_clock_boot_check(void);
 
 
 /* Hybrid Deep-Sleep Clock mode persisted in NVS:
- * 0 = Hybrid (Daytime/USB light standby; Battery Night 10m / Day 2h -> Deep Sleep) [default]
- * 1 = Light Only (never enter Deep Sleep; keep Wi-Fi/BLE always connected)
- * 2 = Aggressive Deep Sleep (on battery, enter Deep Sleep after 10m anytime) */
+ * 0 = Hybrid (Daytime light standby; Battery Night 23:00-06:59 after 5m -> Deep Sleep) [default]
+ * 1 = Light Only (never enter Deep Sleep; keep Wi-Fi connected, suppress wifi_nap)
+ * 2 = Aggressive Deep Sleep (on battery, enter Deep Sleep after 3m anytime) */
 uint8_t sticky_get_ds_mode(void);
 void sticky_set_ds_mode(uint8_t mode);
 uint8_t sticky_cycle_ds_mode(void);
 const char *sticky_ds_mode_label(uint8_t mode);
+
+/* Sleep screen display style persisted in NVS ("ds_style"):
+ * 0 = Pure Sleep Clock (default), 1 = Deep-Sleep Calendar,
+ * 2 = Photo Frame Clock, 3 = Album Photo (clean) */
+uint8_t sticky_get_ds_style(void);
+void sticky_set_ds_style(uint8_t style);
+uint8_t sticky_cycle_ds_style(void);
+const char *sticky_ds_style_label(uint8_t style);
 
 /* Deep-Sleep Clock refresh cadence persisted in NVS ("ds_cadence"):
  * 0 = Hourly Roman numerals (extreme battery life, ~2-3.5 months) [default]
@@ -89,7 +102,7 @@ uint8_t sticky_cycle_ds_clock_cadence(void);
 const char *sticky_ds_clock_cadence_label(uint8_t cadence);
 
 /* Periodic Wi-Fi wake behavior persisted in NVS ("ds_sync_mode"):
- * 0 = Silent headless check (no touch, no BLE, no mascot/ZZZ jump) [default]
+ * 0 = Do not wake for sync (max battery; stays in sleep clock) [default]
  * 1 = Legacy full cold boot (returns false from ds_clock_boot_check) */
 uint8_t sticky_get_ds_sync_mode(void);
 void sticky_set_ds_sync_mode(uint8_t mode);

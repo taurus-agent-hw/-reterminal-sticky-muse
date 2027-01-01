@@ -15,6 +15,7 @@
  */
 #pragma once
 /* What the e-ink face (muse_eink_ui.cpp) and Settings (muse_eink_settings.cpp) share. */
+#include <cmath>
 #include <FreeInkApp.h>
 #include <FreeInkUIDisplayTarget.h>
 #include "muse_eink_text.h"
@@ -30,7 +31,7 @@ using App = freeink::ui::FreeInkApp<160, 96>;
 using Screen = App::ScreenType;
 
 /* The DisplayTarget's font slots: the LVGL UI's fonts. */
-enum : FontId { FONT_UNSCII8, FONT_UNSCII16, FONT_M14, FONT_M16, FONT_M20, FONT_M28, FONT_M84, FONT_M36, FONT_M44 };
+enum : FontId { FONT_UNSCII8, FONT_UNSCII16, FONT_M14, FONT_M16, FONT_M20, FONT_M28, FONT_M84, FONT_M36 };
 /* Semantic font aliases for consistent CJK sharpness and maintenance across screens.
  * Avoid FONT_M14 for Chinese text: Unifont 16x16 bitmap crushed to 14 px loses legibility. */
 static constexpr FontId FONT_CAPTION = FONT_M16;
@@ -55,6 +56,14 @@ void draw_icon_temp(int x, int y, Color color = Color::Black);
 void draw_icon_hum(int x, int y, Color color = Color::Black);
 void draw_icon_batt(int x, int y, int pct, Color color = Color::Black);
 void draw_icon_lock(int x, int y, Color color = Color::Black);
+void shear_rect_oblique(int x, int y, int w, int h, int shear_px = 4);
+/* Shared official pixel-art mascot renderer (reuses s_art / render_art). */
+void draw_muse_avatar_at(int cx, int cy, int px);
+bool sticky_settings_show_top_batt(void);
+void sticky_settings_set_show_top_batt(bool show);
+bool sticky_settings_show_top_wifi(void);
+void sticky_settings_set_show_top_wifi(bool show);
+bool muse_is_wifi_connected(void);
 /* Shared icon & scaled CJK helpers reused across Home, HA, and Sleep Calendar. */
 enum class WifiBadgeState : uint8_t { Connected, Connecting, Disconnected };
 void draw_wifi_badge(int cx, int cy, int r, WifiBadgeState st, Color color = Color::Black);
@@ -62,9 +71,35 @@ void draw_weather_icon(int cx, int cy, int r, const char *summary, Color color =
 void draw_raindrop_icon(int x, int y, int sz, Color color = Color::Black);
 void draw_indoor_icon(int cx, int cy, int r, Color color = Color::Black);
 void draw_frame_icon(freeink::ui::DisplayTarget *t, int cx, int cy, int r);
+/* Shared circular refresh icon used by HA, Stocks, and Weather headers. */
+inline void draw_vec_refresh(freeink::ui::DisplayTarget *t, int cx, int cy, int r)
+{
+    if (!t) return;
+    Paint ink = Paint::solid(Color::Black);
+    const int steps = 36;
+    for (int i = 0; i < steps; ++i) {
+        float a = -0.35f + (float)i * 4.85f / (float)steps;
+        int x = cx + (int)lroundf((float)r * cosf(a));
+        int y = cy + (int)lroundf((float)r * sinf(a));
+        t->fill(Rect{(int16_t)(x - 1), (int16_t)(y - 1), 2, 2}, ink);
+    }
+    t->line(freeink::ui::Point{(int16_t)(cx + r - 2), (int16_t)(cy - 9)},
+            freeink::ui::Point{(int16_t)(cx + r + 1), (int16_t)(cy - 2)}, 2, ink);
+    t->line(freeink::ui::Point{(int16_t)(cx + r + 1), (int16_t)(cy - 2)},
+            freeink::ui::Point{(int16_t)(cx + r - 7), (int16_t)(cy - 2)}, 2, ink);
+}
 void draw_cjk_scaled_centered(int cx, int cy, int target_px, const char *utf8,
                               Color color = Color::Black, int gap = 4);
 void ha_short_label_2chars(const char *src, char *out, size_t cap);
+/* Scaled crisp mixed TTF + CJK text helpers (exact 1:1 TTF at target px + crisp CJK scaling). */
+int text_width_sized(uint16_t px, const char *text);
+int line_height_sized(uint16_t px);
+void draw_text_sized(int x, int y, uint16_t px, const char *text, Color color = Color::Black);
+void draw_text_centered_sized(int cx, int y, uint16_t px, const char *text, Color color = Color::Black);
+int count_wrapped_sized(int max_w, uint16_t px, const char *text);
+void fit_utf8_sized(uint16_t px, const char *src, int max_w, char *dst, size_t cap);
+int draw_wrapped_sized(int x, int y, int max_w, int line_h, int max_lines, uint16_t px,
+                       const char *text, Color color = Color::Black);
 /* Word-wrapped into w px, at most max_lines, the last ending in "..." if
  * there's more. Returns the lines drawn. */
 int draw_wrapped(int x, int y, int w, FontId font, const char *text, int max_lines, int line_space,
@@ -87,6 +122,7 @@ int wrapped_lines(int w, FontId font, const char *text);
 
 /* The fonts (muse_eink_fonts.cpp), into the target's slots. */
 bool fonts_init(freeink::ui::DisplayTarget &target);
+bool font_has_glyph(uint32_t cp);
 
 /* Settings (muse_eink_settings.cpp), drawn in place of the face. */
 void settings_setup(App &app);
@@ -119,37 +155,46 @@ inline void fit_utf8_text(FontId font, const char *src, int max_w, char *dst, si
     if (!dst || cap == 0) return;
     dst[0] = '\0';
     if (!src || !src[0]) return;
-    if (text_width(font, src) <= max_w) {
-        snprintf(dst, cap, "%s", src);
+    size_t slen = strlen(src);
+    if (text_width(font, src) <= max_w && slen < cap) {
+        memcpy(dst, src, slen + 1);
+        return;
+    }
+    if (cap <= 4) {
+        size_t dots = cap - 1;
+        memset(dst, '.', dots);
+        dst[dots] = '\0';
         return;
     }
     char probe[96];
-    size_t len = strlen(src);
-    if (len >= sizeof(probe) - 4) len = sizeof(probe) - 5;
+    size_t max_prefix = sizeof(probe) - 5;
+    if (cap - 4 < max_prefix) max_prefix = cap - 4;
+    size_t len = slen < max_prefix ? slen : max_prefix;
     while (len > 0) {
         while (len > 0 && ((unsigned char)src[len] & 0xC0) == 0x80) len--;
         if (len == 0) break;
         memcpy(probe, src, len);
         memcpy(probe + len, "...", 4);
         if (text_width(font, probe) <= max_w) {
-            snprintf(dst, cap, "%.*s", (int)(cap - 1), probe);
+            memcpy(dst, probe, len + 4);
             return;
         }
         len--;
     }
-    snprintf(dst, cap, "...");
+    memcpy(dst, "...", 4);
 }
 
 /* From a handler: draw again as soon as the current refresh is done. */
 void request_draw(void);
 void request_clean_refresh(void);
+void request_weighted_refresh(uint16_t weight);
 /* Fence old-page touches until the replacement page is presented. */
 void navigation_changed(void);
 void request_face(void);
 
 inline bool hit_header_back(int16_t x, int16_t y, int hdr_h = 66)
 {
-    return y <= hdr_h && x <= 72;
+    return y <= hdr_h && x <= 104;
 }
 
 void muse_ui_open_settings(void);

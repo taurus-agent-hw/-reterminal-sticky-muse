@@ -1,7 +1,7 @@
 # Copyright (c) 2026 limengdu
 # SPDX-License-Identifier: Apache-2.0
-# Seeed reTerminal Sticky Muse UI: ESP32-S3, 32 MB flash (16 MB used),
-# 8 MB octal PSRAM and a USB-UART bridge. Load after sdkconfig.muse.
+# Seeed reTerminal Sticky Muse UI: ESP32-S3, 32 MB flash (DIO 80 MHz),
+# 8 MB octal PSRAM and a USB-UART bridge. Self-contained after sdkconfig.defaults.
 # Hardware reference: Seeed-reTerminal-E10xx-Firmware factory_fw,
 # main/boards/reterminal_e1005/config.h and reterminal_e1005.cpp
 # (MIT, Copyright (c) 2026 JoJang2u).
@@ -10,7 +10,9 @@ CONFIG_MUSE_DEVICE_MODEL_ID="muse-gadget-reterminal-sticky"
 CONFIG_MUSE_DEVICE_MODEL_NAME="Seeed reTerminal Sticky"
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
 
+CONFIG_MUSE_ENABLED=y
 CONFIG_MUSE_BOARD_RETERMINAL_STICKY=y
+CONFIG_MUSE_UI_FREEINK=y
 CONFIG_MUSE_CJK_FONT=y
 CONFIG_HOMEHUB_LED_BACKEND_MUSE=y
 CONFIG_HOMEHUB_BLE_NAME_SUFFIX="-Disp"
@@ -20,6 +22,7 @@ CONFIG_HOMEHUB_RETERMINAL_SHT4X=y
 CONFIG_HOMEHUB_RETERMINAL_SHT4X_TEMP_OFFSET=0
 
 CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=n
 CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
 CONFIG_ESPTOOLPY_FLASHSIZE_32MB=y
 CONFIG_ESPTOOLPY_FLASHSIZE="32MB"
@@ -35,17 +38,20 @@ CONFIG_SPIRAM_SPEED_80M=y
 CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
 
 # Taurus IME & Voice UX enhancements
-CONFIG_MUSE_LATEST_REPLY=y
 CONFIG_MUSE_VOICE_NOTE_TOGGLE=y
 
-# 32 MB Dual-Boot Partition Table (Muse ota_0/ota_1 + Taurus CrossPlay ota_2 at 0x1000000)
+# 32 MB Dual-Boot Partition Table (Muse ota_0 8M @ 0x20000 + Taurus CrossPlay ota_1 7M @ 0x820000)
+CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_OFFSET=0x8000
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_muse_sticky_32mb.csv"
 
-# v2.5 Performance, Battery & Bloat Optimization
-# Keep Wi-Fi hot paths in flash (on ESP32-S3 IRAM shares internal SRAM with DRAM/DMA)
+# v2.5+ Performance, Battery & Bloat Optimization
+# Keep Wi-Fi / PHY / LWIP hot paths in flash (on ESP32-S3 IRAM shares internal SRAM with DRAM/DMA)
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+CONFIG_COMPILER_OPTIMIZATION_PERF=n
 CONFIG_ESP_WIFI_IRAM_OPT=n
 CONFIG_ESP_WIFI_RX_IRAM_OPT=n
+CONFIG_ESP_PHY_IRAM_OPT=n
 
 # Move ~17 KB avatar/audio static buffers + EXT_RAM_BSS_ATTR statics to PSRAM
 CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
@@ -70,7 +76,9 @@ CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=2048
 CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
 # Align with Sticky low-internal-RAM checklist (override sdkconfig.defaults)
 CONFIG_LWIP_IRAM_OPTIMIZATION=n
+CONFIG_LWIP_EXTRA_IRAM_OPTIMIZATION=n
 CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=8
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=32
 CONFIG_MBEDTLS_HARDWARE_AES=n
 CONFIG_ESP_WIFI_RX_BA_WIN=16
 
@@ -87,4 +95,8 @@ CONFIG_MUSE_STICKY_SD=y
 CONFIG_PM_ENABLE=y
 CONFIG_FREERTOS_USE_TICKLESS_IDLE=y
 
-CONFIG_MUSE_CJK_HD_16=y
+# Align PSRAM task stack capability with sdkconfig.sticky (wx_fetch / hw_zh_tw / discover)
+CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y
+# FreeType vector CJK (sticky_cjk.otf) supersedes legacy 16px bitmap HD font on FreeInk builds.
+# Sticky has 8 MB Octal PSRAM (~4.98 MB free steady-state); keep full 8s mic / 512 KB MP3 buffers.
+# CONFIG_MUSE_HATCH_COMPACT_BUFFERS is not set

@@ -49,10 +49,56 @@ class StrokePad {
   }
 
   void markStroke() { ++strokeGen_; }
+  uint32_t strokeGen() const { return strokeGen_; }
   bool isIdleUnrecognized(uint32_t nowMs, uint32_t idleMs = 650u) const {
     return isIdleReady(nowMs, idleMs) && (recognizedGen_ != strokeGen_);
   }
   void markRecognized() { recognizedGen_ = strokeGen_; }
+
+  static int hexNibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+  }
+
+  static bool parseHex4(const char* p, uint32_t& out) {
+    uint32_t v = 0u;
+    for (int i = 0; i < 4; ++i) {
+      int n = hexNibble(p[i]);
+      if (n < 0) return false;
+      v = (v << 4) | static_cast<uint32_t>(n);
+    }
+    out = v;
+    return true;
+  }
+
+  static size_t appendUtf8Codepoint(char* dst, size_t len, size_t cap, uint32_t cp, bool& truncated) {
+    if (cp == 0u || cp > 0x10FFFFu) return len;
+    if (cp < 0x80u) {
+      if (len + 1u < cap) dst[len++] = static_cast<char>(cp);
+      else truncated = true;
+    } else if (cp < 0x800u) {
+      if (len + 2u < cap) {
+        dst[len++] = static_cast<char>(0xC0u | (cp >> 6));
+        dst[len++] = static_cast<char>(0x80u | (cp & 0x3Fu));
+      } else truncated = true;
+    } else if (cp < 0x10000u) {
+      if (len + 3u < cap) {
+        dst[len++] = static_cast<char>(0xE0u | (cp >> 12));
+        dst[len++] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+        dst[len++] = static_cast<char>(0x80u | (cp & 0x3Fu));
+      } else truncated = true;
+    } else {
+      if (len + 4u < cap) {
+        dst[len++] = static_cast<char>(0xF0u | (cp >> 18));
+        dst[len++] = static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu));
+        dst[len++] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+        dst[len++] = static_cast<char>(0x80u | (cp & 0x3Fu));
+      } else truncated = true;
+    }
+    return len;
+  }
 
   size_t parseCandidatesJson(const char* json) {
     if (!json) return 0u;
@@ -71,7 +117,35 @@ class StrokePad {
       size_t len = 0u;
       bool truncated = false;
       while (*p && *p != '"') {
-        if (*p == '\\' && p[1]) ++p;
+        if (*p == '\\' && p[1]) {
+          ++p;
+          if (*p == 'u' && p[1] && p[2] && p[3] && p[4]) {
+            uint32_t cp = 0u;
+            if (parseHex4(p + 1, cp)) {
+              p += 5;
+              if (cp >= 0xD800u && cp <= 0xDBFFu && p[0] == '\\' && p[1] == 'u' &&
+                  p[2] && p[3] && p[4] && p[5]) {
+                uint32_t lo = 0u;
+                if (parseHex4(p + 2, lo) && lo >= 0xDC00u && lo <= 0xDFFFu) {
+                  cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                  p += 6;
+                }
+              }
+              /* Reject lone UTF-16 surrogates (invalid in UTF-8) */
+              if (cp >= 0xD800u && cp <= 0xDFFFu) continue;
+              len = appendUtf8Codepoint(bufs[cnt], len, sizeof(bufs[0]), cp, truncated);
+              continue;
+            }
+          }
+          char esc = *p;
+          if (esc == 'n') esc = '\n';
+          else if (esc == 'r') esc = '\r';
+          else if (esc == 't') esc = '\t';
+          if (len + 1u < sizeof(bufs[0])) bufs[cnt][len++] = esc;
+          else truncated = true;
+          ++p;
+          continue;
+        }
         if (len + 1u < sizeof(bufs[0])) {
           bufs[cnt][len++] = *p;
         } else {
@@ -279,17 +353,22 @@ class StrokePad {
     };
 
     append("{\"w\":%d,\"h\":%d,\"ink\":[", padW, padH);
-    for (uint8_t i = 0u; i < strokeCount_ && !overflow && pos + 16u < outSz; ++i) {
+    for (uint8_t i = 0u; i < strokeCount_ && !overflow; ++i) {
+      if (pos + 16u >= outSz) { overflow = true; break; }
       if (i > 0u) appendLit(",");
       appendLit("[[");
       const auto& s = strokes_[i];
-      for (uint8_t j = 0u; j < s.count && !overflow && pos + 12u < outSz; ++j) {
+      for (uint8_t j = 0u; j < s.count && !overflow; ++j) {
+        if (pos + 12u >= outSz) { overflow = true; break; }
         append("%s%d", (j > 0u ? "," : ""), s.pts[j].x);
       }
+      if (overflow) break;
       appendLit("],[");
-      for (uint8_t j = 0u; j < s.count && !overflow && pos + 12u < outSz; ++j) {
+      for (uint8_t j = 0u; j < s.count && !overflow; ++j) {
+        if (pos + 12u >= outSz) { overflow = true; break; }
         append("%s%d", (j > 0u ? "," : ""), s.pts[j].y);
       }
+      if (overflow) break;
       appendLit("]]");
     }
     if (overflow || pos + 2u >= outSz) {
@@ -297,7 +376,11 @@ class StrokePad {
       return 0u;
     }
     appendLit("]}");
-    return overflow ? 0u : pos;
+    if (overflow) {
+      out[0] = '\0';
+      return 0u;
+    }
+    return pos;
   }
 
   void setCandidates(const char* const* list, size_t n) {

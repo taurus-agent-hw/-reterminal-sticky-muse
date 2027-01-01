@@ -1,33 +1,38 @@
-# Muse_Sticky (v2.9.94) — reTerminal Sticky Firmware
+# Muse_Sticky (v2.9.103) — reTerminal Sticky Firmware
 
 [![CodeCraft Hub](https://img.shields.io/badge/CodeCraft%20Hub-Muse__Sticky-blue)](https://codecraft.seeed.cc/hub/view-application/14295-muse_sticky)
 [![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20A%20Coffee-taurus.lhw-FFDD00?style=flat&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/taurus.lhw)
-[![Release](https://img.shields.io/badge/Release-v2.9.94-green)](https://github.com/taurus-agent-hw/-reterminal-sticky-muse/releases/tag/v2.9.94)
+[![Release](https://img.shields.io/badge/Release-v2.9.103-green)](https://github.com/taurus-agent-hw/-reterminal-sticky-muse/releases/tag/v2.9.103)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
 
 Single-board, slimmed, and security-hardened **Muse Gadget SDK** firmware tailored exclusively for the **Seeed Studio reTerminal Sticky** (ESP32-S3, 32 MB Flash DIO 80 MHz, 8 MB Octal PSRAM, 3.97" 800×480 SSD1677 e-paper, GT911 touch, PCF8563 RTC, SHT40, BQ27220).
 
-> **繁體中文說明**：請參閱 [README_ZH_TW.md](README_ZH_TW.md)｜**Release Notes**：[RELEASE_NOTES_v2.9.94.md](RELEASE_NOTES_v2.9.94.md)
+> **繁體中文說明**：請參閱 [README_ZH_TW.md](README_ZH_TW.md)｜**Release Notes**：[RELEASE_NOTES_v2.9.103.md](RELEASE_NOTES_v2.9.103.md)
 >
-> **Previous public GitHub baseline**: [`taurus-agent-hw/-reterminal-sticky-muse`](https://github.com/taurus-agent-hw/-reterminal-sticky-muse) (`v2.9.61`, 79-Patch).
+> **Previous public GitHub baseline**: [`taurus-agent-hw/-reterminal-sticky-muse`](https://github.com/taurus-agent-hw/-reterminal-sticky-muse) (`v2.9.94`).
 >
-> **⚠️ DO NOT FLASH**: **`v2.9.77`** and **`v2.9.83`** have known OOM issues and must not be flashed.
+> **⚠️ DO NOT FLASH**: **`v2.9.77`**, **`v2.9.83`**, and the mislabeled `v2.9.42base` builds (`pdca348`/`pdca366`/`pdca369`) must not be flashed.
 
-## What's New in v2.9.94
+## What's New in v2.9.103
 
-- **Toolchain & Memory Gate**: Built with **ESP-IDF v6.0.3** (`xtensa-esp-elf/esp-15.2.0_20251204`). `muse-gadget.bin` is **`3,805,184 B` (`0x3a1000`)**, leaving **`48%` (`0x35f000`) free** in the `0x700000` app slot (**128 KB smaller** than `v2.9.93`). Memory gate **PASS** (`flash_mode=DIO`, `IRAM_seg4=93,700 B`, `DRAM_seg1=0x3fc9ba00`).
-- **Single-Board Slimming (-40.3%)**: Pruned 211 obsolete/non-Sticky files (`34.41 MB → 20.55 MB`) plus 6 unreferenced non-Sticky partition/sdkconfig files (`partitions_c3_oled_042.csv`, `partitions_cyd_4mb.csv`, `partitions_mosaico_vibe2.csv`, `partitions_opengnd_sku01.csv`, `partitions_waveshare_c6_lcd_147.csv`, `sdkconfig.defaults.esp32c61`). Retained **Chinese + English fonts only** (CJK 16 / HD 16 / HD 22 + Latin) and preserved `esp32/components/muse_apps/` for future expansion.
-- **Zero Unsafe C APIs**: Replaced all `strcpy`, `strcat`, `sprintf`, and `atoi` calls across `main/` and `components/muse/` with bounded equivalents (`strlcpy`, `snprintf`, `strtol`, `strtoul`). Verified **0/0/0/0/0** unsafe calls (the single `gets(` regex hit is a prose comment in `muse_app_view.h:36`).
-- **Power & UI Fixes**: Includes `pdca317` (`CONFIG_BT_CTRL_MODEM_SLEEP=y`, `MODE_1`, `CONFIG_ESP_WIFI_SLP_IRAM_OPT=n`), `pdca312` concentric arc Wi-Fi badge (`draw_wifi_badge`), and `pdca315` dual power-save settings (`每小時(極致省電)` / `靜默聯網(無觸控)`).
-- **Security Note on `dev_signing_key.pem`**: Verified intentionally committed upstream public shared development key referenced by `sdkconfig.defaults` (`SHARED DEV KEY checked into the repo`). Do **not** replace it with production keys; `.gitignore` now also excludes `*.env`, `muse.env`, and `.sdk-token`.
+- **Toolchain & Memory Verification**: Built with **ESP-IDF v6.0.3** (`Dec 25 2026 08:59:56`). `muse-gadget.bin` is **`4,001,792 B` (`0x3d1000`)**, `IRAM=101,376 B` (`seg2+seg4`), `DRAM=40,384 B` (`seg1`), `flash_mode=DIO 80 MHz 32MB`. Verified on both **`3D8250`** and **`192288`** (`tunnel_up`, `hatch.state: "Connected"`, `link.state: "Online"`, `hb min=48–57 KB`, steady DMA `95–96 KB`).
+- **Flash Offset Safety**: `flash_manifest.json` locks `ota_data_initial.bin` to **`0x15000`** (never `0xd000`, which would overwrite NVS).
+- **Dynamic Stocks Watchlist v2 (`v2.9.102–v2.9.103`)**: Up to 20 dynamic symbols (`add/remove/clear/replace`, `tab/order/visible/note`, 4-per-page pagination, legacy compatibility layer removed).
+- **Zhuyin IME `B227–B233` Integration**: Synced `sticky_keyboard.h`, `taurus_phrase_dict.h`, and `taurus_viterbi_ime.h` (sorted binary search `kAssoc2Sorted`, expanded AI/ops/HW phrase keys, packed fast paths, layout guards, and preserved Muse extensions).
+- **Toolbox & Music Utilities (`v2.9.96–v2.9.101`)**: Added `muse_eink_tuner.{cpp,h}` (16 kHz PDM mic YIN guitar tuner, 60 chord diagrams, metronome), `muse_eink_ha_core.h`, `muse_eink_reader_core.h`, `muse_guitar_core.h`, `muse_frame_cache.h`, `muse_photo_clock_core.h`, and UTF-8 / Stocks 16 KB fallback fixes.
+- **Note on `link.register` Size**: Current payload is **`6,326 / 8,192 B`** (77.2%, `1,866 B` headroom remaining). Keep future schema additions under `8,192 B`.
 
-## Changelog Digest (`v2.9.61` → `v2.9.94`)
+## Changelog Digest (`v2.9.61` → `v2.9.103`)
 
-Summary of key milestones since the previous public GitHub release (`v2.9.61`, 79-Patch):
+Summary of key milestones since the previous public GitHub releases (`v2.9.94` / `v2.9.61`):
 
 | Version Range | Key Functional & Architectural Updates |
 | --- | --- |
-| **v2.9.94** *(Latest)* | Single-board slimming (-40.3%, 217 obsolete/non-Sticky files removed), zero unsafe C APIs (0/0/0/0/0), `pdca317` BT modem sleep, `pdca312` concentric arc Wi-Fi badge, `pdca315` dual power-save modes; `muse-gadget.bin` reduced by 128 KB (`0x3a1000`, 48% free). |
+| **v2.9.103** *(Latest)* | Consolidated release with `flash_manifest.json`, dynamic stocks watchlist v2, Zhuyin IME `B233`, toolbox core headers, and dual-device verification (`3D8250` & `192288`). |
+| **v2.9.102** | Clean dynamic stocks watchlist v2 (max 20, `add/remove/clear/replace`, `tab/order/visible/note`, 4-per-page pagination, zero legacy compat). |
+| **v2.9.96 – v2.9.101** | Live 16 kHz PDM mic YIN guitar tuner, 60 chord diagrams, metronome, sleep style setting, `TB03–TB08` toolbox refactors, Zhuyin IME `B227–B232`, and refreshed `esp_app_desc_t` + `0x15000` flash offset fix. |
+| **v2.9.95 (`v2994base`)** | Rebuilt on real `v2.9.94` ReleaseReady base (`pdca373–pdca378`), replacing the invalid `v2.9.42base` (`pdca369`) build. |
+| **v2.9.94** *(Prev. GitHub)* | Single-board slimming (-40.3%, 217 obsolete/non-Sticky files removed), zero unsafe C APIs (0/0/0/0/0), `pdca317` BT modem sleep, `pdca312` concentric arc Wi-Fi badge, `pdca315` dual power-save modes; `muse-gadget.bin` reduced by 128 KB (`0x3a1000`, 48% free). |
 | **v2.9.91 – v2.9.93** | Concentric arc Wi-Fi status icon (`draw_wifi_badge`), dual-mode deep-sleep clock & silent Wi-Fi wake power optimization, hourly ultra-low-power setting, and consolidated PDCA #306–#315 regressions. |
 | **v2.9.88 – v2.9.90** | Restored A96 calendar UI (`v2.9.90`), dynamic color-temperature bar & camera preview, 8-slot serial layout, and removal of legacy photo-frame branch (`v2.9.88`). |
 | **v2.9.84 – v2.9.87** | Critical OOM boot-loop fix (`v2.9.84`), P0 stability & P1 HA generalization (`v2.9.85`), NVS key / Pomodoro & Stocks mutex / offline draw fixes (`v2.9.86`), and HA 2×2 two-page 8-slot configurable layout with dynamic `input_select`, fan `preset_modes`, and `media_stop` button (`v2.9.87`). |
@@ -54,7 +59,7 @@ Summary of key milestones since the previous public GitHub release (`v2.9.61`, 7
 
 ## Flashing (`921600` baud default)
 
-Download prebuilt binaries from [Releases (`v2.9.94`)](https://github.com/taurus-agent-hw/-reterminal-sticky-muse/releases/tag/v2.9.94) (`muse-gadget-v2.9.94-bin.zip`).
+Download prebuilt binaries from [Releases (`v2.9.103`)](https://github.com/taurus-agent-hw/-reterminal-sticky-muse/releases/tag/v2.9.103) (`muse-gadget-v2.9.103-bin.zip`).
 
 ### Recommended: App-Only Flash (preserves NVS / Wi-Fi / pairing)
 ```bash
@@ -76,20 +81,19 @@ idf.py build
 
 Set your own SDK token via `idf.py menuconfig` or over serial (`>sdk_token=mgst_...`). Obtain an SDK token from [gadgets.muse.ai](https://gadgets.muse.ai/settings/sdk-tokens).
 
-## v2.9.94 Binary Checksums
+## v2.9.103 Binary Checksums
 
 | File | Offset | Size (B) | SHA-256 |
 | --- | --- | ---: | --- |
-| `muse-gadget-v2.9.94-bin.zip` | — | 2,516,996 | `b78726cd68379e9ab1bac23b4fb071969e06e4629ca67c76943b41ed36f10584` |
-| `muse-gadget.bin` | `0x20000` | 3,805,184 | `66de6a00ba127b3b803a69f994a15ef4869e8e35873487f422f229d9d30fe050` |
-| `bootloader.bin` | `0x0` | 20,208 | `9808cfdd2620ae01cc307e62c9c72b531f94f012f0d03c3d56cafaa8f6f62339` |
+| `muse-gadget-v2.9.103-bin.zip` | — | 2,614,053 | `8cf1c93e3fd3d3cec0fca01902370052e94e7e143a9bc666c98a6bef30bf9dc7` |
+| `muse-gadget.bin` | `0x20000` | 4,001,792 | `5a9cc1fdc3ab6868461fbceb5c69c6412b4d41d18715f9c76bcd163e976e8758` |
+| `bootloader.bin` | `0x0` | 21,312 | `f3a4c6a8a7a4bafd58d7f8ab0eeb11138e5f36d0aa01fd9ac9968749e6886a36` |
 | `partition-table.bin` | `0x8000` | 3,072 | `7d25daed99ba5facf3fa4d8e863d4a2e7c29ffa6bf934ad2dd78c67ce6f4c779` |
 | `ota_data_initial.bin` | `0x15000` | 8,192 | `7d2c7ac4888bfd75cd5f56e8d61f69595121183afc81556c876732fd3782c62f` |
-| `phy_init_data.bin` | `0x17000` | 144 | `6ab5d4967e217525a869b23b4a6cb737bed91ca56d793d58474d168464eec1dd` |
 
 ## Companion Module: Sticky Zhuyin IME
 
-- **Release-Ready (`v2.9.33-B167-pdca321`)**: `sticky-zhuyin-ime-v2.9.33-B167_PDCA318_321_ReleaseReady.zip` — integrates `pdca318` (ZWS/keycap sanitizer), `pdca320` (`canEraseWithinRegion()` Flash erase boundary guard), and `pdca321` (Traditional Chinese Kinsoku line-break rules), with `__pycache__/*.pyc` cleaned.
+- **Latest (`v2.9.33-B233`)**: [`taurus-agent-hw/sticky-zhuyin-ime`](https://github.com/taurus-agent-hw/sticky-zhuyin-ime) (`sticky-zhuyin-ime-v2.9.33-B233_FullPatched.zip`) — synced with `Muse_Sticky v2.9.103`.
 
 ## License
 

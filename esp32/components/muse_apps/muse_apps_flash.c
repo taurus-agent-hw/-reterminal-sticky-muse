@@ -131,12 +131,14 @@ const char *muse_apps_flash_put(const char *root, const char *name, const uint8_
                                 size_t free_bytes, bool *replaced, char *err, size_t err_len) {
     *replaced = false;
     // A file takes its size plus a block or two of LittleFS's own.
-    if (len + 8192 > free_bytes) return fail(err, err_len, "no_space", "not enough room on the gadget");
+    if (free_bytes < 8192 || len > free_bytes - 8192) {
+        return fail(err, err_len, "no_space", "not enough room on the gadget");
+    }
     FILE *f;
     char tmp[PATH_CAP];
     const char *code = muse_apps_flash_create(root, name, &f, tmp, sizeof(tmp), err, err_len);
     if (code) return code;
-    bool ok = (!len || fwrite(data, 1, len, f) == len);
+    bool ok = (!len || fwrite(data, 1, len, f) == len) && fflush(f) == 0 && fsync(fileno(f)) == 0;
     ok = (fclose(f) == 0) && ok;
     if (!ok) {
         muse_apps_flash_abort(tmp);

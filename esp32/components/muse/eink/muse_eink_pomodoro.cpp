@@ -3,8 +3,11 @@
  */
 #include "muse_eink_pomodoro.h"
 #include "muse_sticky_push.h"
+#include "muse_clock.h"
 #include "cJSON.h"
 #include <atomic>
+#include <ctime>
+#include "muse_eink_util.h"
 #include <cstring>
 #include "taurus/sticky_toolbox_kbd.h"
 
@@ -20,17 +23,36 @@ static constexpr const char *kNvsNs = "sticky_pomo";
 static constexpr int kModeSecs[3] = {25 * 60, 5 * 60, 15 * 60};
 static const char *const kModeNames[3] = {"專注 25", "短休 5", "長休 15"};
 
-static bool s_open = false;
+static std::atomic<bool> s_open{false};
 static bool s_loaded = false;
 static int s_mode = 0;
-static bool s_running = false;
+static std::atomic<bool> s_running{false};
 static int s_total_sec = kModeSecs[0];
 static int s_remain_sec = kModeSecs[0];
 static int s_completed = 0;
+static int32_t s_done_ymd = 0;
 static int64_t s_last_tick_us = 0;
 static char s_banner[40] = "準備專注";
 static char s_task_name[48] = "";
 static std::atomic<bool> s_remote_dirty{false};
+static SemaphoreHandle_t s_pomo_mtx = nullptr;
+static portMUX_TYPE s_pomo_init_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static void ensure_pomo_mtx(void)
+{
+    muse_eink_util::ensure_mutex(s_pomo_mtx, s_pomo_init_mux);
+}
+
+struct PomoGuard {
+    bool locked = false;
+    explicit PomoGuard(uint32_t wait_ms = 100) {
+        ensure_pomo_mtx();
+        if (s_pomo_mtx) locked = (xSemaphoreTake(s_pomo_mtx, pdMS_TO_TICKS(wait_ms)) == pdTRUE);
+    }
+    ~PomoGuard() {
+        if (locked && s_pomo_mtx) xSemaphoreGive(s_pomo_mtx);
+    }
+};
 
 struct PomoLayout {
     bool landscape;
@@ -118,6 +140,44 @@ static PomoLayout compute_pomo_layout(int W, int H)
     return L;
 }
 
+static int32_t current_local_ymd(void)
+{
+    int64_t utc_ms = 0;
+    int16_t off_min = 480;
+    uint8_t flags = 0;
+    muse_clock_get(&utc_ms, &off_min, &flags);
+    if (utc_ms <= 1700000000000LL) return 0;
+    time_t lt = (time_t)(utc_ms / 1000LL) + (time_t)off_min * 60;
+    struct tm tm_v{};
+    gmtime_r(&lt, &tm_v);
+    return (int32_t)((tm_v.tm_year + 1900) * 10000 + (tm_v.tm_mon + 1) * 100 + tm_v.tm_mday);
+}
+
+static void save_nvs(void);
+
+static void check_midnight_reset_locked(void)
+{
+    int32_t today = current_local_ymd();
+    if (today > 0 && s_done_ymd > 0 && today != s_done_ymd) {
+        s_completed = 0;
+        s_done_ymd = today;
+        save_nvs();
+    } else if (today > 0 && s_done_ymd == 0) {
+        s_done_ymd = today;
+    }
+}
+
+static void flush_elapsed_locked(int64_t now_us)
+{
+    if (!s_running.load() || s_last_tick_us <= 0 || now_us <= s_last_tick_us) return;
+    int64_t el = (now_us - s_last_tick_us) / 1000000LL;
+    if (el > 0) {
+        if (el > 86400LL) el = 86400LL;
+        s_remain_sec = (s_remain_sec > (int)el) ? (s_remain_sec - (int)el) : 0;
+        s_last_tick_us = now_us;
+    }
+}
+
 static void load_nvs(void)
 {
     if (s_loaded) return;
@@ -126,6 +186,8 @@ static void load_nvs(void)
     if (nvs_open(kNvsNs, NVS_READONLY, &nh) == ESP_OK) {
         uint8_t c = 0;
         if (nvs_get_u8(nh, "done", &c) == ESP_OK) s_completed = c;
+        int32_t ymd = 0;
+        if (nvs_get_i32(nh, "done_ymd", &ymd) == ESP_OK) s_done_ymd = ymd;
         size_t tlen = sizeof(s_task_name);
         if (nvs_get_str(nh, "task", s_task_name, &tlen) != ESP_OK) {
             s_task_name[0] = '\0';
@@ -133,6 +195,7 @@ static void load_nvs(void)
         s_task_name[sizeof(s_task_name) - 1] = '\0';
         nvs_close(nh);
     }
+    check_midnight_reset_locked();
 }
 
 static void save_task_nvs(void)
@@ -147,34 +210,19 @@ static void save_task_nvs(void)
 
 static void copy_utf8_safe(char *dst, size_t cap, const char *src)
 {
-    if (!dst || cap == 0) return;
-    if (!src) { dst[0] = '\0'; return; }
-    size_t i = 0;
-    while (src[i] && i + 1 < cap) {
-        unsigned char c = (unsigned char)src[i];
-        size_t clen = 1;
-        if ((c & 0x80u) == 0) clen = 1;
-        else if ((c & 0xE0u) == 0xC0u) clen = 2;
-        else if ((c & 0xF0u) == 0xE0u) clen = 3;
-        else if ((c & 0xF8u) == 0xF0u) clen = 4;
-        else break;
-        if (i + clen >= cap) break;
-        bool valid = true;
-        for (size_t k = 1; k < clen; ++k) {
-            if (((unsigned char)src[i + k] & 0xC0u) != 0x80u) { valid = false; break; }
-        }
-        if (!valid) break;
-        for (size_t k = 0; k < clen; ++k) dst[i + k] = src[i + k];
-        i += clen;
-    }
-    dst[i] = '\0';
+    muse_eink_util::copy_utf8_safe(dst, cap, src);
 }
 
 static void on_pomo_task_confirmed(const char *text, void *ctx)
 {
     (void)ctx;
-    copy_utf8_safe(s_task_name, sizeof(s_task_name), text ? text : "");
-    save_task_nvs();
+    {
+        PomoGuard _guard;
+        if (!_guard.locked) return;
+        copy_utf8_safe(s_task_name, sizeof(s_task_name), text ? text : "");
+        save_task_nvs();
+    }
+    request_draw();
 }
 
 static void save_nvs(void)
@@ -182,6 +230,7 @@ static void save_nvs(void)
     nvs_handle_t nh = 0;
     if (nvs_open(kNvsNs, NVS_READWRITE, &nh) == ESP_OK) {
         nvs_set_u8(nh, "done", (uint8_t)(s_completed > 250 ? 250 : s_completed));
+        if (s_done_ymd > 0) nvs_set_i32(nh, "done_ymd", s_done_ymd);
         nvs_commit(nh);
         nvs_close(nh);
     }
@@ -215,8 +264,14 @@ static void draw_progress_ring(freeink::ui::DisplayTarget *t, int cx, int cy, in
 
 void pomodoro_open(void)
 {
-    load_nvs();
-    s_open = true;
+    {
+        PomoGuard _guard;
+        if (_guard.locked) {
+            load_nvs();
+            check_midnight_reset_locked();
+        }
+    }
+    s_open.store(true, std::memory_order_release);
     navigation_changed();
     request_draw();
 }
@@ -224,13 +279,13 @@ void pomodoro_open(void)
 void pomodoro_close(void)
 {
     if (toolbox_kbd::modal().isOpen()) toolbox_kbd::modal().close(true);
-    s_open = false;
+    s_open.store(false, std::memory_order_release);
     navigation_changed();
     request_draw();
 }
 
-bool pomodoro_is_open(void) { return s_open; }
-bool pomodoro_is_running(void) { return s_running; }
+bool pomodoro_is_open(void) { return s_open.load(std::memory_order_acquire); }
+bool pomodoro_is_running(void) { return s_running.load(); }
 
 void pomodoro_screen(Screen &screen)
 {
@@ -242,6 +297,23 @@ void pomodoro_screen(Screen &screen)
         toolbox_kbd::modal().draw(t, W, H);
         return;
     }
+
+    int mode = 0, total_sec = kModeSecs[0], remain_sec = kModeSecs[0], completed = 0;
+    bool running = false;
+    char banner[40] = {};
+    char task_name[48] = {};
+    {
+        PomoGuard _guard(60);
+        if (!_guard.locked) return;
+        mode = s_mode;
+        running = s_running.load();
+        total_sec = s_total_sec;
+        remain_sec = s_remain_sec;
+        completed = s_completed;
+        copy_utf8_safe(banner, sizeof(banner), s_banner);
+        copy_utf8_safe(task_name, sizeof(task_name), s_task_name);
+    }
+
     const PomoLayout L = compute_pomo_layout(W, H);
     Paint ink = Paint::solid(Color::Black);
     t->fill(Rect{0, 0, (int16_t)W, (int16_t)H}, Paint::solid(Color::White));
@@ -251,15 +323,17 @@ void pomodoro_screen(Screen &screen)
     draw_text_centered(W / 2, L.landscape ? 12 : 16, FONT_M28, "番茄鐘");
     t->fill(Rect{0, (int16_t)L.header_h, (int16_t)W, 2}, ink);
 
-    /* Frameless 3-mode tab bar with 4px active underline */
+    /* 3-mode tab bar with inverted highlight on active mode */
     const int mw = W / 3;
     for (int i = 0; i < 3; ++i) {
         const int x0 = i * mw;
-        draw_text_centered(x0 + mw / 2, L.mode_y + (L.landscape ? 11 : 14), FONT_M20, kModeNames[i]);
-        if (i == s_mode) {
-            t->fill(Rect{(int16_t)(x0 + 24), (int16_t)(L.mode_y + L.mode_h - 4),
-                         (int16_t)(mw - 48), 4}, ink);
+        const int tw = (i == 2) ? (W - x0) : mw;
+        const bool active = (i == mode);
+        if (active) {
+            t->fill(Rect{(int16_t)x0, (int16_t)L.mode_y, (int16_t)tw, (int16_t)L.mode_h}, ink);
         }
+        draw_text_centered(x0 + tw / 2, L.mode_y + (L.landscape ? 11 : 14), FONT_M20, kModeNames[i],
+                           active ? Color::White : Color::Black);
     }
     t->fill(Rect{0, (int16_t)(L.mode_y + L.mode_h), (int16_t)W, 1}, ink);
     if (L.landscape) {
@@ -268,17 +342,19 @@ void pomodoro_screen(Screen &screen)
     }
 
     /* Large circular progress ring + huge FONT_M84 countdown */
-    const float frac = (s_total_sec > 0) ? ((float)s_remain_sec / (float)s_total_sec) : 0.0f;
+    const float frac = (total_sec > 0) ? ((float)remain_sec / (float)total_sec) : 0.0f;
     draw_progress_ring(t, L.ring_cx, L.ring_cy, L.ring_r, frac);
 
+    const int disp_rem = (remain_sec > 0) ? remain_sec : 0;
     char clk[16];
-    snprintf(clk, sizeof(clk), "%02d:%02d", s_remain_sec / 60, s_remain_sec % 60);
-    draw_text_centered(L.ring_cx, L.ring_cy - 42, FONT_M84, clk);
-    const char *sub_lbl = s_task_name[0] ? s_task_name : s_banner;
+    snprintf(clk, sizeof(clk), "%02d:%02d", disp_rem / 60, disp_rem % 60);
+    const FontId clk_font = (disp_rem >= 6000) ? FONT_M36 : FONT_M84;
+    draw_text_centered(L.ring_cx, L.ring_cy - (disp_rem >= 6000 ? 30 : 62), clk_font, clk);
+    const char *sub_lbl = task_name[0] ? task_name : banner;
     char fit_sub[48];
     fit_utf8_text(FONT_M20, sub_lbl, 210, fit_sub, sizeof(fit_sub));
-    draw_text_centered(L.ring_cx, L.ring_cy + 44, FONT_M20, fit_sub);
-    toolbox_kbd::draw_vec_edit(t, L.ring_cx + text_width(FONT_M20, fit_sub) / 2 + 20, L.ring_cy + 56, Color::Black);
+    draw_text_centered(L.ring_cx, L.ring_cy + 58, FONT_M20, fit_sub);
+    toolbox_kbd::draw_vec_edit(t, L.ring_cx + text_width(FONT_M20, fit_sub) / 2 + 20, L.ring_cy + 69, Color::Black);
 
     /* Frameless 3-column action bar separated by hairlines */
     const int cw = L.ctrl_x1 - L.ctrl_x0;
@@ -286,9 +362,15 @@ void pomodoro_screen(Screen &screen)
     t->fill(Rect{(int16_t)L.ctrl_c1, (int16_t)L.ctrl_y, 1, (int16_t)L.ctrl_h}, ink);
     t->fill(Rect{(int16_t)L.ctrl_c2, (int16_t)L.ctrl_y, 1, (int16_t)L.ctrl_h}, ink);
 
-    const Color adj_col = s_running ? Color::DarkGray : Color::Black;
+    const Color adj_col = running ? Color::DarkGray : Color::Black;
     draw_text_centered(L.ctrl_x0 + (L.ctrl_c1 - L.ctrl_x0) / 2, L.ctrl_y + (L.ctrl_h - 24) / 2, FONT_M20, "-5 分", adj_col);
-    draw_text_centered(L.ctrl_c1 + (L.ctrl_c2 - L.ctrl_c1) / 2, L.ctrl_y + (L.ctrl_h - 32) / 2, FONT_M28, s_running ? "暫停" : "開始專注");
+    if (running) {
+        t->fill(Rect{(int16_t)(L.ctrl_c1 + 1), (int16_t)(L.ctrl_y + 2),
+                     (int16_t)(L.ctrl_c2 - L.ctrl_c1 - 1), (int16_t)(L.ctrl_h - 2)}, ink);
+    }
+    draw_text_centered(L.ctrl_c1 + (L.ctrl_c2 - L.ctrl_c1) / 2, L.ctrl_y + (L.ctrl_h - 32) / 2,
+                       FONT_M28, running ? "暫停" : "開始專注",
+                       running ? Color::White : Color::Black);
     draw_text_centered(L.ctrl_c2 + (L.ctrl_x1 - L.ctrl_c2) / 2, L.ctrl_y + (L.ctrl_h - 24) / 2, FONT_M20, "+5 分", adj_col);
 
     /* Frameless 2-column footer: Reset | Completed count */
@@ -298,12 +380,12 @@ void pomodoro_screen(Screen &screen)
     draw_text_centered(L.stat_x0 + (L.reset_x1 - L.stat_x0) / 2, L.stat_y + (L.stat_h - 24) / 2, FONT_M20, "重設");
 
     char stat[40];
-    snprintf(stat, sizeof(stat), "今日完成 %d 顆番茄", s_completed);
+    snprintf(stat, sizeof(stat), "今日完成 %d 顆番茄", completed);
     draw_text_centered(L.reset_x1 + (L.stat_x1 - L.reset_x1) / 2, L.stat_y + (L.stat_h - 24) / 2, FONT_M20, stat);
     t->fill(Rect{(int16_t)L.stat_x0, (int16_t)(L.stat_y + L.stat_h), (int16_t)sw, 1}, ink);
 
     /* Minimal tomato dots */
-    const int show_dots = (s_completed > 8) ? 8 : s_completed;
+    const int show_dots = (completed > 8) ? 8 : completed;
     const int dot_gap = L.landscape ? 32 : 30;
     const int dot_x0 = L.dot_cx - (7 * dot_gap) / 2;
     for (int i = 0; i < 8; ++i) {
@@ -332,88 +414,111 @@ bool pomodoro_touch(int16_t x, int16_t y, bool down, bool is_move, int64_t now_u
         int idx = (x * 3) / W;
         if (idx < 0) idx = 0;
         if (idx > 2) idx = 2;
-        s_mode = idx;
-        s_running = false;
-        s_total_sec = kModeSecs[idx];
-        s_remain_sec = kModeSecs[idx];
-        snprintf(s_banner, sizeof(s_banner), "%s 模式", kModeNames[idx]);
-        request_draw();
+        bool updated = false;
+        {
+            PomoGuard _guard;
+            if (_guard.locked) {
+                s_mode = idx;
+                s_running.store(false);
+                s_total_sec = kModeSecs[idx];
+                s_remain_sec = kModeSecs[idx];
+                snprintf(s_banner, sizeof(s_banner), "%s 模式", kModeNames[idx]);
+                updated = true;
+            }
+        }
+        if (updated) request_draw();
         return true;
     }
     if (y >= L.ctrl_y && y <= L.ctrl_y + L.ctrl_h && x >= L.ctrl_x0 && x <= L.ctrl_x1) {
-        if (x < L.ctrl_c1 && !s_running) {
-            s_total_sec = (s_total_sec > 300) ? (s_total_sec - 300) : 60;
-            s_remain_sec = s_total_sec;
-            request_draw();
-        } else if (x >= L.ctrl_c1 && x <= L.ctrl_c2) {
-            s_running = !s_running;
-            s_last_tick_us = now_us;
-            snprintf(s_banner, sizeof(s_banner), s_running ? "專注計時中" : "已暫停");
-            request_draw();
-        } else if (x > L.ctrl_c2 && !s_running) {
-            s_total_sec = (s_total_sec < 90 * 60) ? (s_total_sec + 300) : 90 * 60;
-            s_remain_sec = s_total_sec;
-            request_draw();
+        bool need_draw = false;
+        {
+            PomoGuard _guard;
+            if (_guard.locked) {
+                const bool running = s_running.load();
+                if (x < L.ctrl_c1 && !running) {
+                    s_total_sec = (s_total_sec > 300) ? (s_total_sec - 300) : 60;
+                    s_remain_sec = s_total_sec;
+                    need_draw = true;
+                } else if (x >= L.ctrl_c1 && x <= L.ctrl_c2) {
+                    const bool next_run = !running;
+                    if (!next_run) flush_elapsed_locked(now_us);
+                    s_running.store(next_run);
+                    s_last_tick_us = now_us;
+                    snprintf(s_banner, sizeof(s_banner), next_run ? "專注計時中" : "已暫停");
+                    need_draw = true;
+                } else if (x > L.ctrl_c2 && !running) {
+                    s_total_sec = (s_total_sec < 90 * 60) ? (s_total_sec + 300) : 90 * 60;
+                    s_remain_sec = s_total_sec;
+                    need_draw = true;
+                }
+            }
         }
+        if (need_draw) request_draw();
         return true;
     }
     if (y >= L.task_y0 && y <= L.task_y1 && x >= L.task_x0 && x <= L.task_x1) {
-        toolbox_kbd::modal().open("設定專注任務", s_task_name, 40,
+        char task_snap[48] = {};
+        {
+            PomoGuard _guard;
+            if (_guard.locked) copy_utf8_safe(task_snap, sizeof(task_snap), s_task_name);
+        }
+        toolbox_kbd::modal().open("設定專注任務", task_snap, 40,
                                   sticky_keyboard::Layer::Zhuyin, nullptr, 0,
                                   on_pomo_task_confirmed, nullptr);
         return true;
     }
     if (y >= L.stat_y && y <= L.stat_y + L.stat_h && x >= L.stat_x0 && x < L.reset_x1) {
-        s_running = false;
-        s_remain_sec = s_total_sec;
-        snprintf(s_banner, sizeof(s_banner), "已重設");
-        request_draw();
+        bool updated = false;
+        {
+            PomoGuard _guard;
+            if (_guard.locked) {
+                s_running.store(false);
+                s_remain_sec = s_total_sec;
+                snprintf(s_banner, sizeof(s_banner), "已重設");
+                updated = true;
+            }
+        }
+        if (updated) request_draw();
         return true;
     }
     return true;
 }
 
-static SemaphoreHandle_t s_pomo_mtx = nullptr;
-struct PomoGuard {
-    bool locked = false;
-    PomoGuard() {
-        if (!s_pomo_mtx) s_pomo_mtx = xSemaphoreCreateMutex();
-        if (s_pomo_mtx) locked = (xSemaphoreTake(s_pomo_mtx, pdMS_TO_TICKS(100)) == pdTRUE);
-    }
-    ~PomoGuard() {
-        if (locked && s_pomo_mtx) xSemaphoreGive(s_pomo_mtx);
-    }
-};
-
 bool pomodoro_tick(void)
 {
-    if (s_pomo_mtx && xSemaphoreTake(s_pomo_mtx, pdMS_TO_TICKS(20)) != pdTRUE) return false;
-    struct TickUnlock { bool h; ~TickUnlock() { if (h && s_pomo_mtx) xSemaphoreGive(s_pomo_mtx); } } _tu{s_pomo_mtx != nullptr};
+    PomoGuard _guard(20);
+    if (!_guard.locked) return false;
+    int prev_comp = s_completed;
+    check_midnight_reset_locked();
+    if (s_completed != prev_comp) s_remote_dirty.store(true);
     if (s_remote_dirty.exchange(false)) {
         return true;
     }
-    if (!s_running) return false;
+    if (!s_running.load()) return false;
     int64_t now_us = esp_timer_get_time();
-    if (s_last_tick_us == 0) {
+    if (s_last_tick_us == 0 || now_us < s_last_tick_us) {
         s_last_tick_us = now_us;
         return false;
     }
     int64_t elapsed_sec = (now_us - s_last_tick_us) / 1000000LL;
-    if (elapsed_sec < 5) return false;
+    const int64_t cadence = (s_remain_sec <= 60) ? 5LL : 15LL;
+    if (elapsed_sec < cadence) return false;
     if (elapsed_sec > 86400LL) elapsed_sec = 86400LL;
 
     s_last_tick_us += elapsed_sec * 1000000LL;
     s_remain_sec -= (int)elapsed_sec;
     if (s_remain_sec <= 0) {
         s_remain_sec = 0;
-        s_running = false;
+        s_running.store(false);
         if (s_mode == 0) {
+            check_midnight_reset_locked();
             s_completed++;
             save_nvs();
             snprintf(s_banner, sizeof(s_banner), "完成！休息一下");
         } else {
             snprintf(s_banner, sizeof(s_banner), "休息結束");
         }
+        sticky_buzzer_beep_async(180);
         request_draw();
         return true;
     }
@@ -426,74 +531,89 @@ bool pomodoro_tick(void)
 extern "C" cJSON *muse_eink_pomo_ctrl_json(cJSON *params, const char **err_code, const char **err_msg)
 {
     using namespace muse_eink;
-    PomoGuard _guard;
-    load_nvs();
-    cJSON *op_j = params ? cJSON_GetObjectItem(params, "op") : nullptr;
-    const char *op = (cJSON_IsString(op_j) && op_j->valuestring) ? op_j->valuestring : "status";
+    bool notify_ui = false;
+    cJSON *out = nullptr;
+    {
+        PomoGuard _guard;
+        if (!_guard.locked) {
+            if (err_code) *err_code = "busy";
+            if (err_msg) *err_msg = "pomodoro lock timeout";
+            return nullptr;
+        }
+        load_nvs();
+        cJSON *op_j = params ? cJSON_GetObjectItem(params, "op") : nullptr;
+        const char *op = (cJSON_IsString(op_j) && op_j->valuestring) ? op_j->valuestring : "status";
 
-    if (strcmp(op, "status") == 0) {
-        /* read-only */
-    } else if (strcmp(op, "start") == 0) {
-        cJSON *mj = params ? cJSON_GetObjectItem(params, "min") : nullptr;
-        if (cJSON_IsNumber(mj) && mj->valueint >= 1 && mj->valueint <= 180) {
-            s_total_sec = mj->valueint * 60;
+        if (strcmp(op, "status") == 0) {
+            check_midnight_reset_locked();
+        } else if (strcmp(op, "start") == 0) {
+            cJSON *mj = params ? cJSON_GetObjectItem(params, "min") : nullptr;
+            if (cJSON_IsNumber(mj) && mj->valueint >= 1 && mj->valueint <= 90) {
+                s_total_sec = mj->valueint * 60;
+                s_remain_sec = s_total_sec;
+            } else {
+                if (s_total_sec <= 0) s_total_sec = kModeSecs[0];
+                if (s_remain_sec <= 0) s_remain_sec = s_total_sec;
+            }
+            cJSON *tj = params ? cJSON_GetObjectItem(params, "task") : nullptr;
+            if (cJSON_IsString(tj) && tj->valuestring) {
+                copy_utf8_safe(s_task_name, sizeof(s_task_name), tj->valuestring);
+                save_task_nvs();
+            }
+            s_running.store(true);
+            s_last_tick_us = esp_timer_get_time();
+            snprintf(s_banner, sizeof(s_banner), "專注進行中");
+            s_remote_dirty.store(true);
+            notify_ui = true;
+        } else if (strcmp(op, "pause") == 0 || strcmp(op, "stop") == 0) {
+            flush_elapsed_locked(esp_timer_get_time());
+            s_running.store(false);
+            snprintf(s_banner, sizeof(s_banner), "已暫停");
+            s_remote_dirty.store(true);
+            notify_ui = true;
+        } else if (strcmp(op, "reset") == 0) {
+            s_running.store(false);
             s_remain_sec = s_total_sec;
+            snprintf(s_banner, sizeof(s_banner), "準備專注");
+            s_remote_dirty.store(true);
+            notify_ui = true;
+        } else if (strcmp(op, "set") == 0) {
+            cJSON *md = params ? cJSON_GetObjectItem(params, "mode") : nullptr;
+            if (cJSON_IsNumber(md) && md->valueint >= 0 && md->valueint <= 2) {
+                s_mode = md->valueint;
+                s_total_sec = kModeSecs[s_mode];
+                s_remain_sec = s_total_sec;
+                s_running.store(false);
+            }
+            cJSON *mj = params ? cJSON_GetObjectItem(params, "min") : nullptr;
+            if (cJSON_IsNumber(mj) && mj->valueint >= 1 && mj->valueint <= 90) {
+                s_total_sec = mj->valueint * 60;
+                s_remain_sec = s_total_sec;
+                s_running.store(false);
+            }
+            cJSON *tj = params ? cJSON_GetObjectItem(params, "task") : nullptr;
+            if (cJSON_IsString(tj) && tj->valuestring) {
+                copy_utf8_safe(s_task_name, sizeof(s_task_name), tj->valuestring);
+                save_task_nvs();
+            }
+            s_remote_dirty.store(true);
+            notify_ui = true;
         } else {
-            if (s_total_sec <= 0) s_total_sec = kModeSecs[0];
-            if (s_remain_sec <= 0) s_remain_sec = s_total_sec;
+            if (err_code) *err_code = "invalid_param";
+            if (err_msg) *err_msg = "op must be status|start|pause|stop|reset|set";
+            return nullptr;
         }
-        cJSON *tj = params ? cJSON_GetObjectItem(params, "task") : nullptr;
-        if (cJSON_IsString(tj) && tj->valuestring) {
-            copy_utf8_safe(s_task_name, sizeof(s_task_name), tj->valuestring);
-            save_task_nvs();
-        }
-        s_running = true;
-        s_last_tick_us = esp_timer_get_time();
-        snprintf(s_banner, sizeof(s_banner), "專注進行中");
-        s_remote_dirty.store(true);
-    } else if (strcmp(op, "pause") == 0 || strcmp(op, "stop") == 0) {
-        s_running = false;
-        snprintf(s_banner, sizeof(s_banner), "已暫停");
-        s_remote_dirty.store(true);
-    } else if (strcmp(op, "reset") == 0) {
-        s_running = false;
-        s_remain_sec = s_total_sec;
-        snprintf(s_banner, sizeof(s_banner), "準備專注");
-        s_remote_dirty.store(true);
-    } else if (strcmp(op, "set") == 0) {
-        cJSON *md = params ? cJSON_GetObjectItem(params, "mode") : nullptr;
-        if (cJSON_IsNumber(md) && md->valueint >= 0 && md->valueint <= 2) {
-            s_mode = md->valueint;
-            s_total_sec = kModeSecs[s_mode];
-            s_remain_sec = s_total_sec;
-            s_running = false;
-        }
-        cJSON *mj = params ? cJSON_GetObjectItem(params, "min") : nullptr;
-        if (cJSON_IsNumber(mj) && mj->valueint >= 1 && mj->valueint <= 180) {
-            s_total_sec = mj->valueint * 60;
-            s_remain_sec = s_total_sec;
-            s_running = false;
-        }
-        cJSON *tj = params ? cJSON_GetObjectItem(params, "task") : nullptr;
-        if (cJSON_IsString(tj) && tj->valuestring) {
-            copy_utf8_safe(s_task_name, sizeof(s_task_name), tj->valuestring);
-            save_task_nvs();
-        }
-        s_remote_dirty.store(true);
-    } else {
-        if (err_code) *err_code = "invalid_param";
-        if (err_msg) *err_msg = "op must be status|start|pause|stop|reset|set";
-        return nullptr;
-    }
 
-    cJSON *out = cJSON_CreateObject();
-    if (!out) return nullptr;
-    cJSON_AddBoolToObject(out, "ok", true);
-    cJSON_AddNumberToObject(out, "run", s_running ? 1 : 0);
-    cJSON_AddNumberToObject(out, "m", s_mode);
-    cJSON_AddNumberToObject(out, "rem", s_remain_sec);
-    cJSON_AddNumberToObject(out, "tot", s_total_sec);
-    cJSON_AddNumberToObject(out, "done", s_completed);
-    cJSON_AddStringToObject(out, "task", s_task_name);
+        out = cJSON_CreateObject();
+        if (!out) return nullptr;
+        cJSON_AddBoolToObject(out, "ok", true);
+        cJSON_AddNumberToObject(out, "run", s_running.load() ? 1 : 0);
+        cJSON_AddNumberToObject(out, "m", s_mode);
+        cJSON_AddNumberToObject(out, "rem", s_remain_sec);
+        cJSON_AddNumberToObject(out, "tot", s_total_sec);
+        cJSON_AddNumberToObject(out, "done", s_completed);
+        cJSON_AddStringToObject(out, "task", s_task_name);
+    }
+    if (notify_ui && s_open.load(std::memory_order_acquire)) request_draw();
     return out;
 }

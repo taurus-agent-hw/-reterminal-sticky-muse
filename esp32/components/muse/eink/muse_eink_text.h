@@ -50,7 +50,7 @@ inline void sanitize_utf8(char *text)
 inline size_t utf8_prefix_bytes(const char *text, size_t limit)
 {
     size_t n = 0;
-    while (text[n] && n < limit) {
+    while (n < limit && text[n]) {
         size_t step = utf8_scalar_bytes(text + n);
         if (step > limit - n) break;
         n += step;

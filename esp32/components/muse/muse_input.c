@@ -117,6 +117,9 @@
 #if CONFIG_MUSE_WATCHER_CAMERA
 #include "boards/watcher_camera.h"
 #endif
+#if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
+#include "sticky_env_rtc.h"
+#endif
 #if CONFIG_MUSE_BOARD_WXM_WG1200
 #include "cJSON.h"
 #include "esp_timer.h"
@@ -363,8 +366,19 @@ static volatile bool s_power_off_armed;   /* the console's power.off=N: at s_pow
 static volatile TickType_t s_power_off_at;
 static bool s_cpu_pd;       /* muse_input_power_init() holds the CPU's retention memory */
 #if CONFIG_PM_ENABLE
-static esp_pm_lock_handle_t s_awake;   /* with s_cpu_pd: held whenever !s_cpu_low */
+static esp_pm_lock_handle_t s_awake;   /* with s_cpu_pd (and Sticky): held whenever !allowed_to_light_sleep */
 static bool s_awake_held;
+#if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
+static StaticSemaphore_t s_pm_mtx_buf;
+static SemaphoreHandle_t s_pm_mtx;
+static esp_pm_lock_handle_t s_cpu_max_lock;
+static bool s_cpu_max_held;
+static int s_sticky_tier = 2;
+static bool s_pm_low;
+static int s_applied_max = -1;
+static int s_applied_min = -1;
+static bool s_applied_ls;
+#endif
 #endif
 static volatile bool s_nap_now;   /* ">nap": asleep, as if on battery, nap without waiting WIFI_NAP_MS */
 
@@ -525,6 +539,9 @@ static void aux_button(bool pressed, bool edge)
     static int sleep_in;    /* ticks until a pending single press sleeps */
     static char saved_caption[64];
     static bool saved_hint;
+#if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
+#include "sticky_env_rtc.h"
+#endif
 #if CONFIG_MUSE_BOARD_WXM_WG1200
     static int64_t press_start_us;
     static bool boot_triggered;
@@ -538,6 +555,9 @@ static void aux_button(bool pressed, bool edge)
         held = 0;
         hinted = false;
         swallow = muse_state_asleep();
+#if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
+#include "sticky_env_rtc.h"
+#endif
 #if CONFIG_MUSE_BOARD_WXM_WG1200
         press_start_us = esp_timer_get_time();
         boot_triggered = false;
@@ -552,6 +572,9 @@ static void aux_button(bool pressed, bool edge)
         }
         return;
     }
+#if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
+#include "sticky_env_rtc.h"
+#endif
 #if CONFIG_MUSE_BOARD_WXM_WG1200
     /* 5 s hold, then release: reset Muse (Link pairing, Wi-Fi, Muse token and
      * VM). Keep holding to 10 s: reboot into WeatherXM, leaving Muse as it is.
@@ -624,6 +647,9 @@ static void aux_button(bool pressed, bool edge)
             sleep_in = DOUBLE_TICKS;
         }
     }
+#if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
+#include "sticky_env_rtc.h"
+#endif
 #if CONFIG_MUSE_BOARD_WXM_WG1200
     else if (edge && !pressed && hinted) {
         muse_state_set_caption("%s", saved_caption);
@@ -1078,9 +1104,87 @@ static void check_sleep(void)
     }
 }
 
+#if CONFIG_PM_ENABLE && CONFIG_MUSE_BOARD_RETERMINAL_STICKY
+static void sticky_ensure_pm_objs(void)
+{
+    if (!s_pm_mtx) {
+        s_pm_mtx = xSemaphoreCreateMutexStatic(&s_pm_mtx_buf);
+    }
+    if (!s_cpu_max_lock) {
+        esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "usb_burst", &s_cpu_max_lock);
+    }
+    if (!s_awake) {
+        if (esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "muse_awake", &s_awake) == ESP_OK) {
+            esp_pm_lock_acquire(s_awake);
+            s_awake_held = true;
+        }
+    }
+}
+
+static void sticky_apply_pm(bool low, int tier)
+{
+    sticky_ensure_pm_objs();
+    if (!s_pm_mtx) return;
+    xSemaphoreTake(s_pm_mtx, portMAX_DELAY);
+    s_pm_low = low;
+    s_sticky_tier = tier;
+    bool usb = (tier >= 2);
+    int max_mhz = usb ? 240 : 160;
+    int min_mhz = usb ? 80 : 40;
+    /* Keep light_sleep_enable=true whenever CPU retention memory is held so
+     * esp_pm_configure() never frees retention state on USB transitions. */
+    bool ls_en = s_cpu_pd ? true : !usb;
+    bool want_max = (tier == 3);
+    bool want_awake = !(!usb && low && tier == 0);
+
+    if (want_awake && !s_awake_held && s_awake) {
+        esp_pm_lock_acquire(s_awake);
+        s_awake_held = true;
+    }
+    if (!want_max && s_cpu_max_held && s_cpu_max_lock) {
+        esp_pm_lock_release(s_cpu_max_lock);
+        s_cpu_max_held = false;
+    }
+    if (max_mhz != s_applied_max || min_mhz != s_applied_min || ls_en != s_applied_ls) {
+        esp_pm_config_t pm = {
+            .max_freq_mhz = max_mhz,
+            .min_freq_mhz = min_mhz,
+            .light_sleep_enable = ls_en,
+        };
+        esp_err_t err = esp_pm_configure(&pm);
+        if (err == ESP_OK) {
+            s_applied_max = max_mhz;
+            s_applied_min = min_mhz;
+            s_applied_ls = ls_en;
+        } else {
+            ESP_LOGW(TAG, "sticky pm (%d..%d ls=%d): %s", min_mhz, max_mhz, (int)ls_en, esp_err_to_name(err));
+        }
+    }
+    if (want_max && !s_cpu_max_held && s_cpu_max_lock) {
+        esp_pm_lock_acquire(s_cpu_max_lock);
+        s_cpu_max_held = true;
+    }
+    if (!want_awake && s_awake_held && s_awake) {
+        esp_pm_lock_release(s_awake);
+        s_awake_held = false;
+    }
+    xSemaphoreGive(s_pm_mtx);
+}
+
+void muse_input_set_pm_tier(int tier)
+{
+    if (tier < 0) tier = 0;
+    if (tier > 3) tier = 3;
+    sticky_apply_pm(s_pm_low, tier);
+}
+#endif
+
 static void set_cpu_low(bool low)
 {
 #if CONFIG_PM_ENABLE
+#if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
+    sticky_apply_pm(low, s_sticky_tier);
+#else
     esp_pm_config_t pm = {
         .max_freq_mhz = CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ,
         .min_freq_mhz = low ? CONFIG_XTAL_FREQ : CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ,
@@ -1104,6 +1208,7 @@ static void set_cpu_low(bool low)
         esp_pm_lock_release(s_awake);
         s_awake_held = false;
     }
+#endif
 #else
     (void)low;
 #endif
@@ -1139,8 +1244,16 @@ void muse_input_power_init(void)
         esp_sleep_cpu_retention_deinit();
         ESP_LOGW(TAG, "CPU stays powered in light sleep: no retention memory (%s)", esp_err_to_name(err));
     } else {
+#if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
+        s_applied_max = CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ;
+        s_applied_min = CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ;
+        s_applied_ls = true;
+#endif
         ESP_LOGI(TAG, "CPU powers down in light sleep: retention memory held");
     }
+#endif
+#if CONFIG_PM_ENABLE && CONFIG_MUSE_BOARD_RETERMINAL_STICKY
+    sticky_ensure_pm_objs();
 #endif
     muse_battery_note_cpu_pd(s_cpu_pd);
 }
@@ -1212,6 +1325,9 @@ static bool update_wifi_nap(TickType_t now, bool paused)
         muse_state_set_as_if_battery(false);
     }
     bool nap = paused && !muse_voice_notes_waiting()
+#if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
+               && (sticky_get_ds_mode() != 1)
+#endif
                && (s_nap_now || (s_cpu_low && now - low_since >= pdMS_TO_TICKS(WIFI_NAP_MS)));
     if (nap != napping) {
         napping = nap;
@@ -2312,6 +2428,37 @@ static bool console_command(char *line, bool whole)
         }
         return true;
     }
+    if (!s_line_wireless && !strncmp(line, "eink.touch=", 11)) {
+        extern bool muse_eink_ui_inject_touch(int x1, int y1, int x2, int y2, int ms) __attribute__((weak));
+        int v[5] = { 0, 0, -1, -1, 0 };
+        int n = sscanf(line + 11, "%d,%d,%d,%d,%d", &v[0], &v[1], &v[2], &v[3], &v[4]);
+        if (n == 2 || n == 5) {
+            if (muse_eink_ui_inject_touch) {
+                bool ok = muse_eink_ui_inject_touch(v[0], v[1], n == 5 ? v[2] : v[0], n == 5 ? v[3] : v[1], n == 5 ? v[4] : 80);
+                printf("@eink.touch %s\n", ok ? "ok" : "busy");
+            } else {
+                printf("@eink.touch unsupported\n");
+            }
+        } else {
+            printf("@eink.touch usage: eink.touch=X,Y[,X2,Y2,MS]\n");
+        }
+        fflush(stdout);
+        return true;
+    }
+    if (!s_line_wireless && (!strcmp(line, "eink.snap") || !strcmp(line, "eink.info") ||
+                             !strcmp(line, "ds.info") || !strcmp(line, "storage.info") ||
+                             !strncmp(line, "eink.ls=", 8) ||
+                             !strncmp(line, "eink.orient=", 12) || !strcmp(line, "eink.home") ||
+                             !strcmp(line, "eink.wake") || !strcmp(line, "eink.clean"))) {
+        extern bool muse_eink_ui_console_cmd(const char *cmd) __attribute__((weak));
+        if (muse_eink_ui_console_cmd) {
+            muse_eink_ui_console_cmd(line);
+        } else {
+            printf("@eink unsupported\n");
+            fflush(stdout);
+        }
+        return true;
+    }
     /* Bench presses on Muse's own screen and buttons, for a bench without
      * fingers (a Mac client's mute check presses every mute path; also over
      * the Nordic UART as !IN <word>: open in bench builds, in release builds
@@ -3069,6 +3216,9 @@ static bool console_command(char *line, bool whole)
         }
         return true;
     }
+#if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
+#include "sticky_env_rtc.h"
+#endif
 #if CONFIG_MUSE_BOARD_WXM_WG1200
     if (!strcmp(line, "ui=weather") || !strcmp(line, "ui=weatherxm")) {
         muse_ui_bench_page(true);
@@ -3085,6 +3235,9 @@ static bool console_command(char *line, bool whole)
         return true;
     }
 #endif
+#endif
+#if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
+#include "sticky_env_rtc.h"
 #endif
 #if CONFIG_MUSE_BOARD_WXM_WG1200
     if (!strcmp(line, "weather")) {

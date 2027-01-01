@@ -222,18 +222,31 @@ idf_component_register(
 )
 
 set(MUSE_GIT_COMMIT_VAL "unknown")
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../version.txt")
+if(DEFINED PROJECT_VER AND NOT "${PROJECT_VER}" STREQUAL "")
+    string(STRIP "${PROJECT_VER}" _pver)
+    string(REGEX REPLACE "^[vV]" "" _pver "${_pver}")
+    if(_pver)
+        set(MUSE_GIT_COMMIT_VAL "v${_pver}")
+    endif()
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../version.txt")
     file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../version.txt" _ver_txt)
     string(STRIP "${_ver_txt}" _ver_txt)
+    string(REGEX REPLACE "^[vV]" "" _ver_txt "${_ver_txt}")
     if(_ver_txt)
         set(MUSE_GIT_COMMIT_VAL "v${_ver_txt}")
     endif()
 endif()
 find_package(Git QUIET)
-if(GIT_FOUND AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/../../.git")
+set(_git_dir "")
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/../.git")
+    set(_git_dir "${CMAKE_CURRENT_LIST_DIR}/..")
+elseif(EXISTS "${CMAKE_CURRENT_LIST_DIR}/../../.git")
+    set(_git_dir "${CMAKE_CURRENT_LIST_DIR}/../..")
+endif()
+if(GIT_FOUND AND _git_dir)
     execute_process(
         COMMAND ${GIT_EXECUTABLE} rev-parse --short HEAD
-        WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/../.."
+        WORKING_DIRECTORY "${_git_dir}"
         OUTPUT_VARIABLE _git_rev
         OUTPUT_STRIP_TRAILING_WHITESPACE
         ERROR_QUIET

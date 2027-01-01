@@ -1,0 +1,39 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f0aeb41..52ff058 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -19,6 +19,23 @@ idf_component_register(
+   SRCS ${_display_srcs}
+        "libs/ui/FreeInkUI/src/FreeInkUI.cpp"
+        "libs/font/FreeInkFont/src/TtfFont.cpp"
++       "libs/font/FreeInkFont/src/FtFont.cpp"
++       "libs/font/FreeInkFont/src/freetype/ft_autofit.c"
++       "libs/font/FreeInkFont/src/freetype/ft_cff.c"
++       "libs/font/FreeInkFont/src/freetype/ft_ftbase.c"
++       "libs/font/FreeInkFont/src/freetype/ft_ftbitmap.c"
++       "libs/font/FreeInkFont/src/freetype/ft_ftdebug.c"
++       "libs/font/FreeInkFont/src/freetype/ft_ftglyph.c"
++       "libs/font/FreeInkFont/src/freetype/ft_ftinit.c"
++       "libs/font/FreeInkFont/src/freetype/ft_ftmm.c"
++       "libs/font/FreeInkFont/src/freetype/ft_ftsystem.c"
++       "libs/font/FreeInkFont/src/freetype/ft_psaux.c"
++       "libs/font/FreeInkFont/src/freetype/ft_pshinter.c"
++       "libs/font/FreeInkFont/src/freetype/ft_psnames.c"
++       "libs/font/FreeInkFont/src/freetype/ft_raster.c"
++       "libs/font/FreeInkFont/src/freetype/ft_sfnt.c"
++       "libs/font/FreeInkFont/src/freetype/ft_smooth.c"
++       "libs/font/FreeInkFont/src/freetype/ft_truetype.c"
+        "libs/font/FreeInkFont/src/Gsub.cpp"
+        "libs/font/FreeInkFont/src/Gpos.cpp"
+        "libs/font/FreeInkFont/src/FontAlloc.c"
+@@ -30,7 +47,9 @@ idf_component_register(
+                "libs/font/FreeInkFont/include"
+   PRIV_INCLUDE_DIRS "libs/display/FreeInkDisplay/src"
+                     "libs/font/FreeInkFont/third_party/stb"
++                    "libs/font/FreeInkFont/third_party/freetype/include"
+   REQUIRES esp_driver_gpio esp_driver_spi esp_timer heap
+   PRIV_REQUIRES esp_pm)
+ 
+-target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-unused-variable -Wno-unused-function)
++target_compile_definitions(${COMPONENT_LIB} PUBLIC FREEINK_FONT_ENABLE_CFF=1 FREEINK_FONT_ENABLE_AUTOHINT=1)
++target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-unused-variable -Wno-unused-function -Wno-maybe-uninitialized)

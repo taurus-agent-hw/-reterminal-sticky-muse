@@ -66,7 +66,15 @@ inline void update(State& st, bool usbAttached, bool hasPct, uint16_t pct, float
         return;
       }
       st.thermalPaused = false;
+      if (hasPct && pct < 90u) {
+        st.chgPausedByCare = false;
+      }
     }
+  } else if (st.thermalPaused) {
+    /* Fail-closed: keep charging paused while temperature sensor is NaN. */
+    st.chgPausedByCare = true;
+    applyChargeEnablePin(true);
+    return;
   }
 
   // Auto one-time 100% top-up after portable use (<60%) or 30-day gauge calibration
@@ -90,7 +98,7 @@ inline void update(State& st, bool usbAttached, bool hasPct, uint16_t pct, float
       if (nowEp > 0) {
         st.lastFull100Epoch = nowEp;
         if (st.dockedAt100Epoch == 0) st.dockedAt100Epoch = nowEp;
-        if ((nowEp - st.dockedAt100Epoch) >= (6UL * 3600UL)) {
+        if (nowEp >= st.dockedAt100Epoch && (nowEp - st.dockedAt100Epoch) >= (6UL * 3600UL)) {
           st.chgBoost100Once = false;
           st.chgPausedByCare = true;
         }

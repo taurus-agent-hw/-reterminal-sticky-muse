@@ -34,12 +34,17 @@
 #include "esp_timer.h"
 
 #include "muse_eink_priv.h"
+#include "muse_eink_util.h"
+#include "taurus/sticky_toolbox_kbd.h"
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
 #include "sticky_env_rtc.h"
 #include "muse_clock.h"
 #include <time.h>
 extern "C" void muse_eink_taurus_clear_all_history(void);
 #include "muse_sticky_push.h"
+#include "muse_sd_worker.h"
+#include "muse_eink_stocks.h"
+#include "muse_eink_ha.h"
 #include "esp_app_desc.h"
 #endif
 
@@ -87,7 +92,7 @@ static inline int settings_pad_bottom() { return (g_w > g_h) ? 32 : 110; }
 #define SHOWN_MAX 96
 #define TEXT_MAX (MUSE_TOKEN_MAX + 1)
 
-enum Page { HOME, WIFI, HATCH, BLE, SOUND, SLEEP, MAINT, BATTERY, POWER, CLOCK, PROXY, TEXT, PAGE_COUNT };
+enum Page { HOME, NETWORK, DISPLAY_CFG, WIFI, HATCH, BLE, SOUND, SLEEP, KEYBOARD, ENV_SENSORS, MAINT, BATTERY, POWER, CLOCK, PROXY, TEXT, PAGE_COUNT };
 
 enum : ActionId {
     ACT_NAV = ACTION_SETTINGS_BASE,
@@ -111,6 +116,7 @@ enum : ActionId {
     ACT_SLEEP_CHOICE,
     ACT_SLEEP_NOW,
     ACT_STICKY_DS_MODE,
+    ACT_STICKY_DS_STYLE,
     ACT_STICKY_DS_CADENCE,
     ACT_STICKY_DS_SYNC_MODE,
     ACT_STICKY_PUSH_WAKE,
@@ -119,8 +125,20 @@ enum : ActionId {
     ACT_CLK_SAVE,
     ACT_CLEAR_HIST,
     ACT_STICKY_DND_TOGGLE,
+    ACT_STICKY_DND_START,
+    ACT_STICKY_DND_END,
     ACT_STICKY_DND_URGENT,
+    ACT_STICKY_KB_FUZZY,
+    ACT_STICKY_KB_LEARN,
+    ACT_STICKY_KB_CAND,
+    ACT_STICKY_ALERT_TEMP,
+    ACT_STICKY_ALERT_HUM,
+    ACT_STICKY_SENSORS_IV,
+    ACT_STICKY_LAN_DISC,
+    ACT_STICKY_CLEAR_MRU,
     ACT_STICKY_BZ_MUTE,
+    ACT_STICKY_TOP_BATT,
+    ACT_STICKY_TOP_WIFI,
     ACT_STICKY_SAVE_IMG,
     ACT_STICKY_CLEAR_IMG,
     ACT_STICKY_SYNC_SD,
@@ -439,7 +457,7 @@ static const char *sleep_name(int secs)
     for (int i = 0; i < SLEEP_COUNT; i++) {
         if (SLEEP_CHOICES[i] == secs) return SLEEP_NAMES[i];
     }
-    return "Custom";
+    return "自訂";
 }
 
 /* ─── Navigation ────────────────────────────────────────────────────────── */
@@ -466,9 +484,7 @@ static void show(Page p)
 
 static void settings_secure_zero(void *p, size_t n)
 {
-    volatile uint8_t *vp = (volatile uint8_t *)p;
-    if (!vp) return;
-    while (n--) *vp++ = 0;
+    muse_eink_util::secure_zero(p, n);
 }
 
 static void close_text(void)
@@ -507,7 +523,16 @@ bool settings_back(void)
         return true;
     }
     if (s_page == PROXY) {
+        network_proxy_wipe(&s_proxy_edit, sizeof(s_proxy_edit));
         show(WIFI);
+        return true;
+    }
+    if (s_page == WIFI || s_page == HATCH || s_page == BLE) {
+        show(NETWORK);
+        return true;
+    }
+    if (s_page == BATTERY || s_page == CLOCK || s_page == POWER) {
+        show(MAINT);
         return true;
     }
     if (s_page != HOME) {
@@ -601,16 +626,12 @@ static char s_home_clock[32] = "未校時";
 static int s_clk_yr = 2026, s_clk_mon = 12, s_clk_day = 9, s_clk_hr = 12, s_clk_min = 0;
 static char s_clk_saved_msg[64] = "";
 static int64_t s_clear_hist_armed_us = 0;
+static int64_t s_clear_img_arm_us = 0;
+static int64_t s_clear_maint_hist_arm_us = 0;
+static int64_t s_clear_mru_arm_us = 0;
 static char s_clear_hist_lbl[48] = "清空全部對話歷史";
 
-static int days_in_month(int y, int m)
-{
-    static const int kDays[12] = {31,28,31,30,31,30,31,31,30,31,30,31};
-    m = std::clamp(m, 1, 12);
-    int d = kDays[m - 1];
-    if (m == 2 && ((y % 4 == 0 && y % 100 != 0) || (y % 400 == 0))) d = 29;
-    return d;
-}
+using muse_eink_util::days_in_month;
 
 static int64_t civil_days_utc(int y, unsigned m, unsigned d)
 {
@@ -760,29 +781,45 @@ static void on_action(const ActionEvent &e, void *)
     case ACT_SPK_SW: g_app->clearTapFlash(); muse_settings_set_speaker_on(!muse_settings_speaker_on()); break;
     case ACT_VOLUME:
         g_app->clearTapFlash();
-        muse_settings_set_volume(e.value);
+        muse_settings_set_volume(e.value * 5);
         muse_voice_request_chirp();
         break;
     case ACT_GAIN: g_app->clearTapFlash(); muse_settings_set_mic_gain(e.value * 3); break;
-    case ACT_SLEEP_CHOICE: g_app->clearTapFlash(); muse_settings_set_sleep_s(SLEEP_CHOICES[e.value]); break;
+    case ACT_SLEEP_CHOICE:
+        g_app->clearTapFlash();
+        if (e.value >= 0 && e.value < SLEEP_COUNT) {
+            muse_settings_set_sleep_s(SLEEP_CHOICES[e.value]);
+        }
+        break;
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
+    case ACT_STICKY_DS_STYLE:
+        g_app->clearTapFlash();
+        sticky_cycle_ds_style();
+        show(SLEEP);
+        break;
     case ACT_STICKY_DS_MODE:
+        g_app->clearTapFlash();
         sticky_cycle_ds_mode();
         request_draw();
         return;
     case ACT_STICKY_DS_CADENCE:
+        g_app->clearTapFlash();
         sticky_cycle_ds_clock_cadence();
         sticky_buzzer_beep_async(25);
         request_draw();
         return;
     case ACT_STICKY_DS_SYNC_MODE:
+        g_app->clearTapFlash();
         sticky_cycle_ds_sync_mode();
         sticky_buzzer_beep_async(25);
         request_draw();
         return;
     case ACT_STICKY_PUSH_WAKE: {
-        int cur = sticky_settings_wakeup_interval_min();
-        int next = (cur == 15) ? 30 : (cur == 30 ? 60 : (cur == 60 ? 0 : 15));
+        g_app->clearTapFlash();
+        const bool on = (sticky_get_ds_sync_mode() == 1);
+        int cur = on ? sticky_settings_wakeup_interval_min() : 0;
+        int next = (cur == 0) ? 15 : (cur == 15 ? 30 : (cur == 30 ? 60 : 0));
+        sticky_set_ds_sync_mode(next > 0 ? 1 : 0);
         cJSON *p = cJSON_CreateObject();
         if (p) {
             cJSON_AddNumberToObject(p, "wakeup_interval_min", next);
@@ -794,6 +831,7 @@ static void on_action(const ActionEvent &e, void *)
         return;
     }
     case ACT_STICKY_USB_TEMP_OFF: {
+        g_app->clearTapFlash();
         float cur = sticky_get_usb_temp_offset_c();
         int step = (int)(cur * 2.0f + 0.5f);
         float next = (step >= 6) ? 0.0f : (float)(step + 1) * 0.5f;
@@ -835,7 +873,15 @@ static void on_action(const ActionEvent &e, void *)
         int64_t local_sec = days * 86400LL + (int64_t)s_clk_hr * 3600LL + (int64_t)s_clk_min * 60LL;
         int64_t utc_sec = local_sec - (int64_t)off_min * 60LL;
         muse_clock_set(utc_sec * 1000LL, true, off_min, true, fl, true);
-        snprintf(s_clk_saved_msg, sizeof(s_clk_saved_msg), "已儲存並寫入硬體 RTC (%02d:%02d)", s_clk_hr, s_clk_min);
+        int64_t verify_ms = INT64_MIN;
+        int16_t verify_off = 0;
+        uint8_t verify_fl = 0;
+        muse_clock_get(&verify_ms, &verify_off, &verify_fl);
+        if (verify_ms != INT64_MIN && verify_ms > 0) {
+            snprintf(s_clk_saved_msg, sizeof(s_clk_saved_msg), "已儲存並寫入硬體 RTC (%02d:%02d)", s_clk_hr, s_clk_min);
+        } else {
+            snprintf(s_clk_saved_msg, sizeof(s_clk_saved_msg), "寫入硬體 RTC 失敗，請重試");
+        }
         break;
     }
     case ACT_CLEAR_HIST:
@@ -857,6 +903,22 @@ static void on_action(const ActionEvent &e, void *)
         sticky_dnd_set(&d);
         break;
     }
+    case ACT_STICKY_DND_START: {
+        g_app->clearTapFlash();
+        sticky_dnd_cfg_t d{};
+        sticky_dnd_get(&d);
+        d.start_hour = (uint8_t)((d.start_hour + 1) % 24);
+        sticky_dnd_set(&d);
+        break;
+    }
+    case ACT_STICKY_DND_END: {
+        g_app->clearTapFlash();
+        sticky_dnd_cfg_t d{};
+        sticky_dnd_get(&d);
+        d.end_hour = (uint8_t)((d.end_hour + 1) % 24);
+        sticky_dnd_set(&d);
+        break;
+    }
     case ACT_STICKY_DND_URGENT: {
         g_app->clearTapFlash();
         sticky_dnd_cfg_t d{};
@@ -865,28 +927,112 @@ static void on_action(const ActionEvent &e, void *)
         sticky_dnd_set(&d);
         break;
     }
+    case ACT_STICKY_KB_FUZZY:
+        g_app->clearTapFlash();
+        sticky_settings_set_kb_fuzzy_tone(!sticky_settings_kb_fuzzy_tone());
+        break;
+    case ACT_STICKY_KB_LEARN:
+        g_app->clearTapFlash();
+        sticky_settings_set_kb_learning(!sticky_settings_kb_learning());
+        break;
+    case ACT_STICKY_KB_CAND: {
+        g_app->clearTapFlash();
+        int nxt = sticky_settings_kb_cand_count() + 1;
+        if (nxt > 8) nxt = 3;
+        sticky_settings_set_kb_cand_count(nxt);
+        break;
+    }
+    case ACT_STICKY_ALERT_TEMP: {
+        g_app->clearTapFlash();
+        static constexpr float kSteps[] = {0.0f, 35.0f, 38.0f, 40.0f, 42.0f};
+        float cur = sticky_settings_alert_temp();
+        int next_i = 0;
+        for (int i = 0; i < 5; ++i) {
+            if (cur <= kSteps[i] + 0.5f) { next_i = (i + 1) % 5; break; }
+        }
+        sticky_settings_set_alert_temp(kSteps[next_i]);
+        break;
+    }
+    case ACT_STICKY_ALERT_HUM: {
+        g_app->clearTapFlash();
+        static constexpr float kSteps[] = {0.0f, 70.0f, 75.0f, 80.0f, 85.0f};
+        float cur = sticky_settings_alert_hum();
+        int next_i = 0;
+        for (int i = 0; i < 5; ++i) {
+            if (cur <= kSteps[i] + 0.5f) { next_i = (i + 1) % 5; break; }
+        }
+        sticky_settings_set_alert_hum(kSteps[next_i]);
+        break;
+    }
+    case ACT_STICKY_SENSORS_IV: {
+        g_app->clearTapFlash();
+        static constexpr int kSteps[] = {30, 60, 120, 300};
+        int cur = sticky_settings_sensors_interval_s();
+        int next_i = 0;
+        for (int i = 0; i < 4; ++i) {
+            if (cur <= kSteps[i]) { next_i = (i + 1) % 4; break; }
+        }
+        sticky_settings_set_sensors_interval_s(kSteps[next_i]);
+        break;
+    }
+    case ACT_STICKY_LAN_DISC:
+        g_app->clearTapFlash();
+        sticky_settings_set_lan_discover(!sticky_settings_lan_discover());
+        break;
+    case ACT_STICKY_CLEAR_MRU: {
+        g_app->clearTapFlash();
+        if (s_clear_mru_arm_us && now - s_clear_mru_arm_us < 5000000LL) {
+            s_clear_mru_arm_us = 0;
+            muse_eink_util::nvs_erase_all_commit("taurus_mru");
+            sticky_buzzer_beep_async(50);
+        } else {
+            s_clear_mru_arm_us = now;
+        }
+        break;
+    }
     case ACT_STICKY_BZ_MUTE:
         g_app->clearTapFlash();
         sticky_settings_set_buzzer_muted(!sticky_settings_buzzer_muted());
         if (!sticky_settings_buzzer_muted()) sticky_buzzer_beep_async(50);
         break;
+    case ACT_STICKY_TOP_BATT:
+        g_app->clearTapFlash();
+        sticky_settings_set_show_top_batt(!sticky_settings_show_top_batt());
+        break;
+    case ACT_STICKY_TOP_WIFI:
+        g_app->clearTapFlash();
+        sticky_settings_set_show_top_wifi(!sticky_settings_show_top_wifi());
+        break;
     case ACT_STICKY_SAVE_IMG:
         g_app->clearTapFlash();
         sticky_settings_set_save_push_images(!sticky_settings_save_push_images());
         break;
-    case ACT_STICKY_CLEAR_IMG:
+    case ACT_STICKY_CLEAR_IMG: {
         g_app->clearTapFlash();
-        sticky_push_clear_images(false);
+        if (s_clear_img_arm_us && now - s_clear_img_arm_us < 5000000LL) {
+            s_clear_img_arm_us = 0;
+            sticky_push_clear_images(false);
+            sticky_buzzer_beep_async(50);
+        } else {
+            s_clear_img_arm_us = now;
+        }
         break;
+    }
     case ACT_STICKY_SYNC_SD:
         g_app->clearTapFlash();
-        sticky_push_sync_to_sd(true);
+        muse_sd_worker_post_sync(true);
         break;
-    case ACT_STICKY_CLEAR_HIST:
+    case ACT_STICKY_CLEAR_HIST: {
         g_app->clearTapFlash();
-        muse_eink_history_clear(nullptr);
-        sticky_buzzer_beep_async(50);
+        if (s_clear_maint_hist_arm_us && now - s_clear_maint_hist_arm_us < 5000000LL) {
+            s_clear_maint_hist_arm_us = 0;
+            muse_eink_history_clear(nullptr);
+            sticky_buzzer_beep_async(50);
+        } else {
+            s_clear_maint_hist_arm_us = now;
+        }
         break;
+    }
 #endif
     case ACT_SLEEP_NOW: g_app->clearTapFlash(); muse_state_set_asleep(true); break;
     case ACT_BATT_RESET:
@@ -915,6 +1061,7 @@ static void on_action(const ActionEvent &e, void *)
     case ACT_KB_DEL: g_app->clearTapFlash(); s_entry.backspace(); break;
     case ACT_KB_LANG:
         g_app->clearTapFlash();
+        if (s_entry.symbols) navigation_changed();
         s_entry.layout = freeink::ui::KeyboardLayoutId::QwertyEn;
         s_entry.shifted = false;
         s_entry.symbols = false;
@@ -1230,16 +1377,35 @@ static void tick_proxy(void) {
     }
 }
 
+static void tick_maint(void)
+{
+    int64_t now = esp_timer_get_time();
+    if (s_clear_img_arm_us && now - s_clear_img_arm_us >= 5000000LL) {
+        s_clear_img_arm_us = 0;
+        s_changed = true;
+        navigation_changed();
+    }
+    if (s_clear_maint_hist_arm_us && now - s_clear_maint_hist_arm_us >= 5000000LL) {
+        s_clear_maint_hist_arm_us = 0;
+        s_changed = true;
+        navigation_changed();
+    }
+}
+
 bool settings_tick(void)
 {
     switch (s_page) {
     case HOME: tick_home(); break;
+    case NETWORK: tick_home(); break;
     case WIFI: tick_wifi(); break;
     case PROXY: tick_proxy(); break;
     case HATCH: tick_hatch(); break;
     case BLE: tick_ble(); break;
     case SOUND: tick_sound(); break;
     case SLEEP: tick_sleep(); break;
+#if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
+    case MAINT: tick_maint(); break;
+#endif
     case BATTERY: tick_battery(); break;
     default: break;
     }
@@ -1254,69 +1420,118 @@ static void title(Screen &screen, const char *text, bool back)
 {
     draw_text_centered(g_w / 2, TITLE_Y, FONT_M20, text, Color::Black, 2);
     if (back) {
-        /* muse_settings_ui.c's back arrow: 56 x 48, left of the title. */
+        /* Unified crisp vector back arrow matching Toolbox / Home / Apps (NEW-UX-5). */
         Rect r = BACK;
         bool pressed = screen.frame().stateFor(ACT_BACK, 0) & freeink::ui::StateFocused;
         if (pressed) screen.target().fill(r, Paint::solid(Color::Black), 12);
-        draw_text_centered(r.x + r.width / 2, r.y + (r.height - line_height(FONT_M20)) / 2, FONT_M20, LV_SYMBOL_LEFT,
-                           pressed ? Color::White : Color::Black);
+        toolbox_kbd::draw_vec_back(target(), r.x + 18, r.y + r.height / 2,
+                                   pressed ? Color::White : Color::Black);
         screen.frame().hit(r, ACT_BACK);
     }
 }
 
 static void page_home(Column &c)
 {
+#if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
+    row(c, LV_SYMBOL_WIFI, "網路與帳號", s_home_wifi, ACT_NAV, NETWORK);
+    row(c, LV_SYMBOL_HOME, "畫面與外觀", sticky_ds_style_label(sticky_get_ds_style()), ACT_NAV, DISPLAY_CFG);
+    row(c, LV_SYMBOL_EYE_CLOSE, "睡眠與省電", s_home_sleep, ACT_NAV, SLEEP);
+    row(c, LV_SYMBOL_VOLUME_MAX, "聲音與勿擾", sticky_settings_buzzer_muted() ? "靜音" : s_home_sound, ACT_NAV, SOUND);
+    row(c, LV_SYMBOL_EDIT, "鍵盤與輸入", nullptr, ACT_NAV, KEYBOARD);
+    row(c, LV_SYMBOL_REFRESH, "環境與感測器", nullptr, ACT_NAV, ENV_SENSORS);
+    row(c, LV_SYMBOL_BATTERY_FULL, "電池與系統", s_home_battery, ACT_NAV, MAINT);
+#else
     row(c, LV_SYMBOL_WIFI, "Wi-Fi", s_home_wifi, ACT_NAV, WIFI);
     row(c, LV_SYMBOL_HOME, "Muse", s_home_hatch, ACT_NAV, HATCH);
     row(c, LV_SYMBOL_BLUETOOTH, "Bluetooth", s_home_ble, ACT_NAV, BLE);
     row(c, LV_SYMBOL_VOLUME_MAX, "Sound", s_home_sound, ACT_NAV, SOUND);
     row(c, LV_SYMBOL_EYE_CLOSE, "待機與深眠", s_home_sleep, ACT_NAV, SLEEP);
     row(c, LV_SYMBOL_BATTERY_FULL, "Battery", s_home_battery, ACT_NAV, BATTERY);
-#if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
-    row(c, LV_SYMBOL_EDIT, "系統與維護", nullptr, ACT_NAV, MAINT);
-    row(c, LV_SYMBOL_EDIT, "時間設定", s_home_clock, ACT_NAV, CLOCK);
-#endif
     if (muse_board->power_off) row(c, LV_SYMBOL_POWER, "Power off", nullptr, ACT_NAV, POWER);
-#if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
-    button(c, s_clear_hist_lbl, ACT_CLEAR_HIST);
 #endif
     note(c, s_about);
 }
+
+#if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
+static void page_network(Column &c)
+{
+    row(c, LV_SYMBOL_WIFI, "Wi-Fi 網路", s_home_wifi, ACT_NAV, WIFI);
+    row(c, LV_SYMBOL_HOME, "Muse 雲端", s_home_hatch, ACT_NAV, HATCH);
+    row(c, LV_SYMBOL_BLUETOOTH, "藍牙配對", s_home_ble, ACT_NAV, BLE);
+}
+
+static void page_display_cfg(Column &c)
+{
+    row(c, nullptr, "休眠畫面樣式", sticky_ds_style_label(sticky_get_ds_style()), ACT_STICKY_DS_STYLE);
+    row(c, nullptr, "頂端列電量", sticky_settings_show_top_batt() ? "顯示" : "隱藏", ACT_STICKY_TOP_BATT);
+    row(c, nullptr, "頂端列 Wi-Fi", sticky_settings_show_top_wifi() ? "顯示" : "隱藏", ACT_STICKY_TOP_WIFI);
+    note(c, "休眠畫面樣式可選擇休眠時鐘、行事曆、相框時鐘或相簿照片。");
+}
+
+static void page_keyboard(Column &c)
+{
+    char kc[16];
+    snprintf(kc, sizeof(kc), "%d 個", sticky_settings_kb_cand_count());
+    row(c, nullptr, "注音模糊聲調", sticky_settings_kb_fuzzy_tone() ? "開啟" : "關閉", ACT_STICKY_KB_FUZZY);
+    row(c, nullptr, "詞頻學習", sticky_settings_kb_learning() ? "開啟" : "關閉", ACT_STICKY_KB_LEARN);
+    row(c, nullptr, "候選字數量", kc, ACT_STICKY_KB_CAND);
+    const int64_t now_m = esp_timer_get_time();
+    const bool mru_armed = (s_clear_mru_arm_us && now_m - s_clear_mru_arm_us < 5000000LL);
+    row(c, nullptr, "清除詞頻記憶", mru_armed ? "再點確認" : "執行", ACT_STICKY_CLEAR_MRU);
+}
+
+static void page_env_sensors(Column &c)
+{
+    char t_lbl[16], at_lbl[16], ah_lbl[16], siv_lbl[16];
+    snprintf(t_lbl, sizeof(t_lbl), "-%.1f°C", (double)sticky_get_usb_temp_offset_c());
+    float at = sticky_settings_alert_temp();
+    float ah = sticky_settings_alert_hum();
+    if (at > 0.5f) snprintf(at_lbl, sizeof(at_lbl), "%.0f°C", (double)at);
+    else snprintf(at_lbl, sizeof(at_lbl), "關閉");
+    if (ah > 0.5f) snprintf(ah_lbl, sizeof(ah_lbl), "%.0f%%", (double)ah);
+    else snprintf(ah_lbl, sizeof(ah_lbl), "關閉");
+    snprintf(siv_lbl, sizeof(siv_lbl), "%d 秒", sticky_settings_sensors_interval_s());
+    row(c, nullptr, "USB 溫度補償", t_lbl, ACT_STICKY_USB_TEMP_OFF);
+    row(c, nullptr, "高溫警報門檻", at_lbl, ACT_STICKY_ALERT_TEMP);
+    row(c, nullptr, "高濕警報門檻", ah_lbl, ACT_STICKY_ALERT_HUM);
+    row(c, nullptr, "取樣間隔", siv_lbl, ACT_STICKY_SENSORS_IV);
+}
+#endif
 
 static void page_wifi(Column &c)
 {
     switch_row(c, "Wi-Fi", s_wifi_on, ACT_WIFI_SW);
     note(c, s_wifi_status);
-    if (s_saved_n > 0) note(c, "Saved networks");
+    if (s_saved_n > 0) note(c, "已儲存網路");
     for (int i = 0; i < s_saved_n; i++) {
         row(c, LV_SYMBOL_WIFI, s_saved[i].ssid, s_saved_vals[i], ACT_WIFI_SAVED, (int16_t)i);
-        row(c, nullptr, "Configure Proxy", nullptr, ACT_WIFI_PROXY, (int16_t)i);
+        row(c, nullptr, "設定代理伺服器", nullptr, ACT_WIFI_PROXY, (int16_t)i);
     }
     if (s_wifi_on) {
-        button(c, s_wifi_scanning ? "Scanning..." : LV_SYMBOL_REFRESH "  Scan for networks", ACT_WIFI_SCAN);
+        button(c, s_wifi_scanning ? "掃描中..." : LV_SYMBOL_REFRESH "  掃描 Wi-Fi 網路", ACT_WIFI_SCAN);
         for (int i = 0; i < s_ap_n; i++) row(c, nullptr, s_aps[i].ssid, s_ap_vals[i], ACT_WIFI_AP, (int16_t)i);
-        if (s_scan_empty) note(c, "No networks found");
+        if (s_scan_empty) note(c, "找不到網路");
     }
-    row(c, LV_SYMBOL_EDIT, "Other network...", nullptr, ACT_WIFI_OTHER);
+    row(c, LV_SYMBOL_EDIT, "其他網路...", nullptr, ACT_WIFI_OTHER);
     if (!s_mac[0]) {
         uint8_t m[6];
         if (esp_read_mac(m, ESP_MAC_WIFI_STA) == ESP_OK) {
             snprintf(s_mac, sizeof(s_mac), "%02X:%02X:%02X:%02X:%02X:%02X", m[0], m[1], m[2], m[3], m[4], m[5]);
         }
     }
-    info_row(c, "MAC address", s_mac);
+    info_row(c, "MAC 位址", s_mac);
     note(c, "Muse remembers up to 8 networks and joins the strongest one in range. Tap a saved one twice to forget it.");
 }
 
 static void page_proxy(Column &c)
 {
     note(c, s_proxy_ssid);
-    row(c, nullptr, "Configure Proxy", s_proxy_mode, ACT_PROXY_MODE);
-    row(c, nullptr, "Server", s_proxy_edit.host, ACT_PROXY_FIELD, 0);
-    row(c, nullptr, "Port", s_proxy_port, ACT_PROXY_FIELD, 1);
-    row(c, nullptr, "Username", s_proxy_edit.username, ACT_PROXY_FIELD, 2);
-    row(c, nullptr, "Password", s_proxy_edit.password[0] ? "********" : "", ACT_PROXY_FIELD, 3);
-    button(c, "Save", ACT_PROXY_SAVE);
+    row(c, nullptr, "代理模式", s_proxy_mode, ACT_PROXY_MODE);
+    row(c, nullptr, "伺服器", s_proxy_edit.host, ACT_PROXY_FIELD, 0);
+    row(c, nullptr, "連接埠", s_proxy_port, ACT_PROXY_FIELD, 1);
+    row(c, nullptr, "帳號", s_proxy_edit.username, ACT_PROXY_FIELD, 2);
+    row(c, nullptr, "密碼", s_proxy_edit.password[0] ? "********" : "", ACT_PROXY_FIELD, 3);
+    button(c, "儲存", ACT_PROXY_SAVE);
     note(c, s_proxy_status);
     note(c, "Cloud connections use this network's proxy. Local traffic stays direct.");
 }
@@ -1330,7 +1545,7 @@ static void page_hatch(Column &c)
     row(c, nullptr, "VM ID", s_hatch_vm, ACT_HATCH_VM);
     row(c, nullptr, "Device token", s_hatch_token, ACT_HATCH_TOKEN);
     row(c, nullptr, "SDK token", s_hatch_sdk, ACT_HATCH_SDK);
-    button(c, "Test connection", ACT_HATCH_TEST);
+    button(c, "測試連線", ACT_HATCH_TEST);
     note(c, "Pair with the Muse app to use your account; a device token here overrides it, and a long one is "
             "easier to send over Bluetooth. The VM ID picks one of your VMs. The SDK token is from "
             "gadgets.muse.ai; one set here replaces the firmware's. "
@@ -1339,9 +1554,9 @@ static void page_hatch(Column &c)
 
 static void page_ble(Column &c)
 {
-    switch_row(c, "Phone setup", s_ble_on, ACT_BLE_SW);
+    switch_row(c, "手機配對設定", s_ble_on, ACT_BLE_SW);
     note(c, s_ble_status);
-    button(c, "Forget paired phones", ACT_BLE_FORGET);
+    button(c, "清除已配對手機", ACT_BLE_FORGET);
     note(c, "When on, Muse is visible to phones nearby. Set up Wi-Fi and your Muse account in the Muse app, "
             "or open tools/muse/ble_setup.html in Chrome, connect, and enter the code Muse shows to pair.");
 }
@@ -1349,34 +1564,60 @@ static void page_ble(Column &c)
 static void page_sound(Column &c)
 {
     char v[16];
+#if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
+    row(c, nullptr, "蜂鳴器提示音", sticky_settings_buzzer_muted() ? "靜音" : "開啟", ACT_STICKY_BZ_MUTE);
+    sticky_dnd_cfg_t d{};
+    sticky_dnd_get(&d);
+    char dnd_lbl[24], sh[12], eh[12];
+    if (d.enabled) snprintf(dnd_lbl, sizeof(dnd_lbl), "%02u:00-%02u:00", d.start_hour, d.end_hour);
+    else snprintf(dnd_lbl, sizeof(dnd_lbl), "關閉");
+    snprintf(sh, sizeof(sh), "%02u:00", d.start_hour);
+    snprintf(eh, sizeof(eh), "%02u:00", d.end_hour);
+    row(c, nullptr, "勿擾時段", dnd_lbl, ACT_STICKY_DND_TOGGLE);
+    row(c, nullptr, "勿擾開始時間", sh, ACT_STICKY_DND_START);
+    row(c, nullptr, "勿擾結束時間", eh, ACT_STICKY_DND_END);
+    row(c, nullptr, "緊急推播穿透", d.urgent_bypass ? "開啟" : "關閉", ACT_STICKY_DND_URGENT);
+#else
     if (muse_board->audio_init) {
-        switch_row(c, "Speaker", s_speaker_on, ACT_SPK_SW);
+        switch_row(c, "喇叭開關", s_speaker_on, ACT_SPK_SW);
         snprintf(v, sizeof(v), "%d%%", s_volume);
         /* Volume in 5% stops: twenty taps' worth along the bar. */
-        slider(c, "Volume", v, 0, 20, s_volume / 5, ACT_VOLUME);
+        slider(c, "喇叭音量", v, 0, 20, s_volume / 5, ACT_VOLUME);
     }
+#endif
     snprintf(v, sizeof(v), "%d dB", s_gain_db);
-    slider(c, "Mic gain", v, 0, MUSE_MIC_GAIN_MAX / 3, s_gain_db / 3, ACT_GAIN);
+    slider(c, "麥克風增益", v, 0, MUSE_MIC_GAIN_MAX / 3, s_gain_db / 3, ACT_GAIN);
 }
 
 static void page_sleep(Column &c)
 {
-    note(c, "第一階段（螢幕淺待機）：無操作後進入待機畫面");
+    note(c, "第一階段（淺待機）：無操作後顯示待機畫面");
+    bool matched_sleep_choice = false;
     for (int i = 0; i < SLEEP_COUNT; i++) {
         bool cur = SLEEP_CHOICES[i] == s_sleep_cur;
+        if (cur) matched_sleep_choice = true;
         row(c, nullptr, SLEEP_NAMES[i], cur ? LV_SYMBOL_OK : "", ACT_SLEEP_CHOICE, (int16_t)i, cur);
     }
+    if (!matched_sleep_choice && s_sleep_cur > 0) {
+        char custom_lbl[32];
+        snprintf(custom_lbl, sizeof(custom_lbl), "自訂 (%d 秒)", s_sleep_cur);
+        info_row(c, custom_lbl, LV_SYMBOL_OK);
+    }
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
-    note(c, "第二階段（深度睡眠）：進入待機後僅電池供電時生效");
-    row(c, nullptr, "深眠時鐘模式", sticky_ds_mode_label(sticky_get_ds_mode()), ACT_STICKY_DS_MODE);
-    row(c, nullptr, "深眠時鐘頻率", sticky_ds_clock_cadence_label(sticky_get_ds_clock_cadence()), ACT_STICKY_DS_CADENCE);
-    row(c, nullptr, "定時聯網方式", sticky_ds_sync_mode_label(sticky_get_ds_sync_mode()), ACT_STICKY_DS_SYNC_MODE);
-    {
+    note(c, "第二階段（深眠）：僅使用電池時生效；夜間23-07僅整點更新羅馬數字");
+    const uint8_t dsm = sticky_get_ds_mode();
+    row(c, nullptr, "深眠時機", sticky_ds_mode_label(dsm), ACT_STICKY_DS_MODE);
+    if (dsm == 1) {
+        info_row(c, "時鐘更新頻率", "僅深眠時生效");
+        info_row(c, "深眠定時收推播", "僅深眠時生效");
+    } else {
+        row(c, nullptr, "時鐘更新頻率", sticky_ds_clock_cadence_label(sticky_get_ds_clock_cadence()), ACT_STICKY_DS_CADENCE);
+        const bool sync_on = (sticky_get_ds_sync_mode() == 1);
         int wk_m = sticky_settings_wakeup_interval_min();
-        char wk_lbl[20];
-        if (wk_m > 0) snprintf(wk_lbl, sizeof(wk_lbl), "每 %d 分", wk_m);
-        else snprintf(wk_lbl, sizeof(wk_lbl), "關閉");
-        row(c, nullptr, "電池定時喚醒", wk_lbl, ACT_STICKY_PUSH_WAKE);
+        char wk_lbl[32];
+        if (sync_on && wk_m > 0) snprintf(wk_lbl, sizeof(wk_lbl), "每 %d 分(白天)", wk_m);
+        else snprintf(wk_lbl, sizeof(wk_lbl), "關閉(最省電)");
+        row(c, nullptr, "深眠定時收推播", wk_lbl, ACT_STICKY_PUSH_WAKE);
     }
     info_row(c, "目前電源檔位", muse_eink_power_tier_name());
     info_row(c, "深眠條件檢查", sticky_sleep_block_reason());
@@ -1388,56 +1629,51 @@ static void page_sleep(Column &c)
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
 static void page_maint(Column &c)
 {
-    {
-        char t_lbl[16];
-        snprintf(t_lbl, sizeof(t_lbl), "-%.1f°C", (double)sticky_get_usb_temp_offset_c());
-        row(c, nullptr, "USB 溫度補償", t_lbl, ACT_STICKY_USB_TEMP_OFF);
-    }
-    sticky_dnd_cfg_t d{};
-    sticky_dnd_get(&d);
-    char dnd_lbl[24];
-    if (d.enabled) snprintf(dnd_lbl, sizeof(dnd_lbl), "%02u:00-%02u:00", d.start_hour, d.end_hour);
-    else snprintf(dnd_lbl, sizeof(dnd_lbl), "關閉");
-    row(c, nullptr, "勿擾時段 (DND)", dnd_lbl, ACT_STICKY_DND_TOGGLE);
-    row(c, nullptr, "緊急推播穿透", d.urgent_bypass ? "開啟" : "關閉", ACT_STICKY_DND_URGENT);
-    row(c, nullptr, "蜂鳴器提示音", sticky_settings_buzzer_muted() ? "靜音" : "開啟", ACT_STICKY_BZ_MUTE);
+    row(c, LV_SYMBOL_BATTERY_FULL, "電池狀態與養護", s_home_battery, ACT_NAV, BATTERY);
+    row(c, LV_SYMBOL_EDIT, "時間設定 (RTC)", s_home_clock, ACT_NAV, CLOCK);
     row(c, nullptr, "推圖保存模式", sticky_settings_save_push_images() ? "Flash保存" : "僅存文字卡", ACT_STICKY_SAVE_IMG);
-    row(c, nullptr, "清除推圖快取", "執行", ACT_STICKY_CLEAR_IMG);
     row(c, nullptr, "備份同步至 SD", "執行", ACT_STICKY_SYNC_SD);
-    row(c, nullptr, "清除歷史紀錄", "執行", ACT_STICKY_CLEAR_HIST);
+    const int64_t now_m = esp_timer_get_time();
+    const bool img_armed = (s_clear_img_arm_us && now_m - s_clear_img_arm_us < 5000000LL);
+    const bool hist_armed = (s_clear_maint_hist_arm_us && now_m - s_clear_maint_hist_arm_us < 5000000LL);
+    row(c, nullptr, "清除推圖快取", img_armed ? "再點確認" : "執行", ACT_STICKY_CLEAR_IMG);
+    row(c, nullptr, "清除歷史紀錄", hist_armed ? "再點確認" : "執行", ACT_STICKY_CLEAR_HIST);
+    row(c, nullptr, "區網探索", sticky_settings_lan_discover() ? "開啟" : "關閉", ACT_STICKY_LAN_DISC);
+    info_row(c, "股市 API 金鑰", stocks_has_finnhub_key() ? "已設定" : "未設定");
+    info_row(c, "家電 HA 權杖", ha_has_token() ? "已設定" : "未設定");
     const esp_app_desc_t *desc = esp_app_get_description();
     if (desc) {
         char vb[64];
         snprintf(vb, sizeof(vb), "%s (%s)", desc->version, desc->date);
         info_row(c, "韌體版本", vb);
     }
+    if (muse_board->power_off) row(c, LV_SYMBOL_POWER, "關機", nullptr, ACT_NAV, POWER);
 }
 #endif
 
 static void page_battery(Column &c)
 {
     note(c, s_batt_status);
-    info_row(c, "Battery", s_batt_level);
+    info_row(c, "目前電量", s_batt_level);
 #if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
     info_row(c, "智慧養護狀態", (muse_state_power().battery_pct < 0) ? "電量計讀取中" : muse_eink_battery_care_label());
 #endif
-    info_row(c, "Used", s_batt_drain);
-    info_row(c, "A full charge", s_batt_full);
-    info_row(c, "Screen off", s_batt_off);
-    if (s_batt_slept[0] && strcmp(s_batt_slept, "-") != 0) info_row(c, "Chip asleep", s_batt_slept);
-    if (s_batt_wakes[0] && strcmp(s_batt_wakes, "-") != 0) info_row(c, "Wakes", s_batt_wakes);
-    if (s_batt_busy[0] && strcmp(s_batt_busy, "-") != 0) info_row(c, "CPU busy", s_batt_busy);
+    info_row(c, "已消耗", s_batt_drain);
+    info_row(c, "推估續航", s_batt_full);
+    info_row(c, "待機時長", s_batt_off);
+    if (s_batt_slept[0] && strcmp(s_batt_slept, "-") != 0) info_row(c, "深眠時長", s_batt_slept);
+    if (s_batt_wakes[0] && strcmp(s_batt_wakes, "-") != 0) info_row(c, "喚醒次數", s_batt_wakes);
+    if (s_batt_busy[0] && strcmp(s_batt_busy, "-") != 0) info_row(c, "CPU 忙碌", s_batt_busy);
     note(c, s_batt_awake);
-    button(c, LV_SYMBOL_REFRESH "  Start over", ACT_BATT_RESET);
-    note(c, "Measures from unplugging USB until it's plugged back in. The gauge moves in 1% steps, so give it a "
-            "few hours. Chip asleep is time in light sleep; CPU busy is time a core was running a task.");
+    button(c, LV_SYMBOL_REFRESH "  重新計數", ACT_BATT_RESET);
+    note(c, "自拔除 USB 起統計至下次插電。電量計以 1% 為單位跳動，建議觀察數小時；深眠時長為 Light Sleep 時間，CPU 忙碌為核心執行任務時間。");
 }
 
 static void page_power(Column &c)
 {
-    note(c, "Power Muse off completely?");
-    button(c, LV_SYMBOL_POWER "  Power off", ACT_POWER_OFF);
-    button(c, "Cancel", ACT_BACK);
+    note(c, "確定要完全關閉 Muse？");
+    button(c, LV_SYMBOL_POWER "  立即關機", ACT_POWER_OFF);
+    button(c, "取消", ACT_BACK);
     char text[128];
     const char *power = muse_board->power_button ? muse_board->power_button : muse_board->talk_button;
     const char *sleep = muse_board->power_button ? muse_board->power_button : muse_board->aux_button;
@@ -1563,13 +1799,28 @@ void settings_screen(Screen &screen)
         page_text(screen);
         return;
     }
-    static const char *const TITLES[PAGE_COUNT] = {"SETTINGS", "WI-FI", "MUSE", "BLUETOOTH", "SOUND",
-                                                   "AUTO-SLEEP", "MAINTENANCE", "BATTERY", "POWER", "CLOCK", "PROXY", ""};
+    static const char *const TITLES[PAGE_COUNT] = {
+#if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
+        "設定", "網路與帳號", "畫面與外觀", "Wi-Fi 網路", "Muse 雲端", "藍牙配對",
+        "聲音與勿擾", "睡眠與省電", "鍵盤與輸入", "環境與感測器", "電池與系統",
+        "電池狀態", "關機", "時間設定", "代理伺服器", ""
+#else
+        "SETTINGS", "NETWORK", "DISPLAY", "WI-FI", "MUSE", "BLUETOOTH",
+        "SOUND", "AUTO-SLEEP", "KEYBOARD", "SENSORS", "MAINTENANCE",
+        "BATTERY", "POWER", "CLOCK", "PROXY", ""
+#endif
+    };
     title(screen, TITLES[s_page], true);
     Column c{&screen, g_w / 2 - LIST_W / 2, LIST_TOP - s_scroll};
     screen.target().setClipRect(Rect{0, LIST_TOP, (int16_t)g_w, (int16_t)(g_h - LIST_TOP)});
     switch (s_page) {
     case HOME: page_home(c); break;
+#if CONFIG_MUSE_BOARD_RETERMINAL_STICKY
+    case NETWORK: page_network(c); break;
+    case DISPLAY_CFG: page_display_cfg(c); break;
+    case KEYBOARD: page_keyboard(c); break;
+    case ENV_SENSORS: page_env_sensors(c); break;
+#endif
     case WIFI: page_wifi(c); break;
     case PROXY: page_proxy(c); break;
     case HATCH: page_hatch(c); break;
@@ -1588,6 +1839,24 @@ void settings_screen(Screen &screen)
     }
     screen.target().setClipRect(Rect{0, 0, (int16_t)g_w, (int16_t)g_h});
     s_content_h = c.y + s_scroll - LIST_TOP;
+    const int view_h = std::max(1, g_h - LIST_TOP);
+    const int total_h = s_content_h + PAD_BOTTOM;
+    const int max_sc = std::max(0, total_h - view_h);
+    if (s_scroll > max_sc) {
+        s_scroll = max_sc;
+        request_draw();
+    }
+    if (max_sc > 0 && view_h > 32) {
+        const int track_x = g_w - 10;
+        const int track_y = LIST_TOP + 8;
+        const int track_h = view_h - 16;
+        int thumb_h = std::max(24, (track_h * view_h) / std::max(total_h, view_h));
+        if (thumb_h > track_h) thumb_h = track_h;
+        int thumb_y = track_y + ((track_h - thumb_h) * s_scroll) / max_sc;
+        Paint ink = Paint::solid(Color::Black);
+        screen.target().stroke(Rect{(int16_t)track_x, (int16_t)track_y, 5, (int16_t)track_h}, ink, 1, 2);
+        screen.target().fill(Rect{(int16_t)track_x, (int16_t)thumb_y, 5, (int16_t)thumb_h}, ink, 2);
+    }
 }
 
 void settings_setup(App &app)

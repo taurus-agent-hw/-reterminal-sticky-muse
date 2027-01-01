@@ -1,0 +1,14 @@
+Muse Sticky v3.0.20r3 (built as 3.0.20+nogit, ESP-IDF v6.0.3)
+Changes over v3.0.20r2:
+1. Batch 1 Concurrency, Crash-Safety & Atomicity Fixes:
+   - `muse_clock.c`: Snapshot `muse_clock_get()` under `s_mux` with NULL-safe out-params and logged RTC write failures.
+   - `muse_eink_games.cpp`: Guarded `Game2048` swipe (`!s_undo_wait_ack`), enforced strict peer MAC filtering & turn checks (`ConnectFour`/`Gomoku`/`Battleship`), Battleship duplicate shot ACK & coord verification, `Memory` deck/undo reset cleanup, and `if (!s_open) return;` in `games_close()`.
+   - `muse_sticky_push.cpp`: Added `fflush_fsync_close()` + `.tmp`/`.bak` `atomic_replace_from_tmp()`, protected buzzer timer/LEDC via `s_bz_ledc_mtx` + generation counter `s_bz_gen` (no NVS in timer callback), serialized `ext_cfg` under `s_ext_mtx`, guarded `now >= s_sen_last_ts`, and atomicized file/dict/backup writes.
+2. Batch 2 Zhuyin IME, Chat History & PSRAM Storage Integrity:
+   - `muse_eink_taurus_chat.h/.cpp` + `sticky_handwriting.h`: Routed Hatch/RPC/voice external mutations safely onto `ui_task` via `taurus_chat_apply_ext_queue_on_ui()`, added `strokeGen()` check + `s_hw_mutex`, bumped history magic to `TCH6` with full header+body CRC32 and safe `TCH5` migration, replaced byte truncations with `copy_utf8_safe()`, persisted empty MRU/ctx clears, and fixed JSON history export schema + atomic write.
+   - `taurus_viterbi_ime.h` + `sticky_flash_assets.h`: Strict header section ordering checks and non-destructive buffer attach (`validateHeaderSections()`).
+   - `sticky_keyboard.h` + `taurus_phrase_dict.h` + `sticky_toolbox_kbd.h`: Replaced unsupported `€` glyph with supported `°` (`U+00B0`), owned candidate strings (`candText_`), multi-syllable `MruEntry::key[25]`, caller-provided `SdPhraseStore` scratch, UTF-8-safe CSV/preview handling, and O(1) byte limit enforcement.
+3. Batch 3 Settings, Apps, Quiz Typography & USB Test Synchronization:
+   - `muse_eink_quiz.cpp` + `muse_eink_fonts.cpp` + `muse_eink_priv.h`: Enlarged Quiz List/Question/Option/Done typography & card sizing to utilize screen space cleanly.
+   - `muse_eink_ui.cpp`: Fixed USB touch wake from sleep (`muse_state_poke()` + dark wake wait), added `s_touch_processing` guard and pending navigation transition sync in `muse_eink_ui_inject_touch()` so rapid sequential `eink.touch` / orientation switches never drop keystrokes (`ㄊㄞˊㄅㄟˇ`) or app launches (`Stocks`, `Settings`).
+   - Verified with ESP-IDF v6.0.3 (0 warnings/errors), host self-tests (`verify_quiz_op_v2.py --selftest --tree`, `verify_stocks_op_v2.py --selftest`), Quiz Question/Feedback/Landscape/Done visual inspection, and 50-point hardware test (`49/50 PASS`, `fatal=0`; step 43 verified on screen `ㄊㄞ` and serial `@eink.info ... settings=0` with `44_ime` confirming `ㄊㄞˊㄅㄟˇ` = `台北`).

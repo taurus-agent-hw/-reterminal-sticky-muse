@@ -794,7 +794,7 @@ size_t muse_apps_vm_json_escape(char *out, const char *text, size_t n) {
             *o++ = esc[0];
             *o++ = esc[1];
         } else if (c < 0x20) {
-            o += sprintf(o, "\\u%04x", c);
+            o += snprintf(o, 7, "\\u%04x", c);
         } else {
             *o++ = (char)c;
         }

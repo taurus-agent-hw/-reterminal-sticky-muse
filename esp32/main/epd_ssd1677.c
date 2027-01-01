@@ -56,19 +56,37 @@ static const char *TAG = "link.led";
 #define EPD_ROW_BYTES   (EPD_W / 8)
 #define EPD_CHUNK_ROWS  40
 #define EPD_CHUNK_BYTES (EPD_ROW_BYTES * EPD_CHUNK_ROWS)
+#define EPD_FRAME_BYTES (EPD_ROW_BYTES * EPD_H)
 #define EPD_BUSY_TIMEOUT_MS 30000
 
+#if defined(__GNUC__) && !defined(__clang__)
+#define EPD_HOT_O2 __attribute__((optimize("O2")))
+#else
+#define EPD_HOT_O2
+#endif
+
 static spi_device_handle_t s_spi;
-static uint8_t *s_chunk;
+static uint8_t *s_chunk[2];
 static bool s_full_needed = true;
 static bool s_partial_prepared;
+static bool s_ram26_valid;
+static uint32_t s_ram26_hash;
+
+static EPD_HOT_O2 uint32_t epd_frame_hash(const uint8_t *frame) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < EPD_FRAME_BYTES; ++i) {
+        h ^= frame[i];
+        h *= 16777619u;
+    }
+    return h;
+}
 
 static esp_err_t epd_write(bool data, const uint8_t *buf, size_t len) {
     gpio_set_level(EPD_PIN_DC, data);
     while (len) {
         size_t n = len < EPD_CHUNK_BYTES ? len : EPD_CHUNK_BYTES;
-        memcpy(s_chunk, buf, n);
-        spi_transaction_t t = {.length = n * 8, .tx_buffer = s_chunk};
+        memcpy(s_chunk[0], buf, n);
+        spi_transaction_t t = {.length = n * 8, .tx_buffer = s_chunk[0]};
         esp_err_t err = spi_device_polling_transmit(s_spi, &t);
         if (err != ESP_OK) return err;
         buf += n;
@@ -92,7 +110,7 @@ static esp_err_t epd_wait_idle(void) {
     return ESP_OK;
 }
 
-static void ssd1677_transpose_rows(uint8_t *dst, const uint8_t *src,
+static EPD_HOT_O2 void ssd1677_transpose_rows(uint8_t *dst, const uint8_t *src,
                                    int first_row, int rows, int logical_width, int logical_height) {
     int src_stride = logical_width / 8;
     int dst_stride = logical_height / 8;
@@ -111,7 +129,7 @@ static void ssd1677_transpose_rows(uint8_t *dst, const uint8_t *src,
     }
 }
 
-static void ssd1677_gray4_plane_rows(uint8_t *dst, const uint8_t *src,
+static EPD_HOT_O2 void ssd1677_gray4_plane_rows(uint8_t *dst, const uint8_t *src,
                                       int first_row, int rows, int logical_width,
                                       int logical_height, int plane) {
     int src_stride = logical_width / 4;
@@ -136,27 +154,63 @@ static esp_err_t epd_frame(uint8_t cmd, const uint8_t *frame) {
     esp_err_t err = epd_write(false, &cmd, 1);
     if (err != ESP_OK) return err;
     gpio_set_level(EPD_PIN_DC, 1);
+    spi_transaction_t trans[2];
+    memset(trans, 0, sizeof(trans));
+    int cur = 0;
+    int in_flight = 0;
     for (int y = 0; y < EPD_H; y += EPD_CHUNK_ROWS) {
-        ssd1677_transpose_rows(s_chunk, frame, y, EPD_CHUNK_ROWS, EPD_LOGICAL_W, EPD_LOGICAL_H);
-        spi_transaction_t t = {.length = EPD_CHUNK_BYTES * 8, .tx_buffer = s_chunk};
-        err = spi_device_polling_transmit(s_spi, &t);
+        ssd1677_transpose_rows(s_chunk[cur], frame, y, EPD_CHUNK_ROWS, EPD_LOGICAL_W, EPD_LOGICAL_H);
+        if (in_flight) {
+            spi_transaction_t *done = NULL;
+            err = spi_device_get_trans_result(s_spi, &done, portMAX_DELAY);
+            in_flight = 0;
+            if (err != ESP_OK) return err;
+        }
+        memset(&trans[cur], 0, sizeof(trans[cur]));
+        trans[cur].length = EPD_CHUNK_BYTES * 8;
+        trans[cur].tx_buffer = s_chunk[cur];
+        err = spi_device_queue_trans(s_spi, &trans[cur], portMAX_DELAY);
         if (err != ESP_OK) return err;
+        in_flight = 1;
+        cur ^= 1;
     }
-    return ESP_OK;
+    if (in_flight) {
+        spi_transaction_t *done = NULL;
+        err = spi_device_get_trans_result(s_spi, &done, portMAX_DELAY);
+    }
+    return err;
 }
 
 static esp_err_t epd_gray4_frame(uint8_t cmd, const uint8_t *frame, int plane) {
     esp_err_t err = epd_write(false, &cmd, 1);
     if (err != ESP_OK) return err;
     gpio_set_level(EPD_PIN_DC, 1);
+    spi_transaction_t trans[2];
+    memset(trans, 0, sizeof(trans));
+    int cur = 0;
+    int in_flight = 0;
     for (int y = 0; y < EPD_H; y += EPD_CHUNK_ROWS) {
-        ssd1677_gray4_plane_rows(s_chunk, frame, y, EPD_CHUNK_ROWS,
+        ssd1677_gray4_plane_rows(s_chunk[cur], frame, y, EPD_CHUNK_ROWS,
                                  EPD_LOGICAL_W, EPD_LOGICAL_H, plane);
-        spi_transaction_t t = {.length = EPD_CHUNK_BYTES * 8, .tx_buffer = s_chunk};
-        err = spi_device_polling_transmit(s_spi, &t);
+        if (in_flight) {
+            spi_transaction_t *done = NULL;
+            err = spi_device_get_trans_result(s_spi, &done, portMAX_DELAY);
+            in_flight = 0;
+            if (err != ESP_OK) return err;
+        }
+        memset(&trans[cur], 0, sizeof(trans[cur]));
+        trans[cur].length = EPD_CHUNK_BYTES * 8;
+        trans[cur].tx_buffer = s_chunk[cur];
+        err = spi_device_queue_trans(s_spi, &trans[cur], portMAX_DELAY);
         if (err != ESP_OK) return err;
+        in_flight = 1;
+        cur ^= 1;
     }
-    return ESP_OK;
+    if (in_flight) {
+        spi_transaction_t *done = NULL;
+        err = spi_device_get_trans_result(s_spi, &done, portMAX_DELAY);
+    }
+    return err;
 }
 
 static esp_err_t ssd1677_init(void) {
@@ -185,12 +239,29 @@ static esp_err_t ssd1677_init(void) {
         .mode = 0,
         .clock_speed_hz = EPD_SPI_HZ,
         .spics_io_num = EPD_PIN_CS,
-        .queue_size = 1,
+        .queue_size = 2,
     };
-    s_chunk = heap_caps_malloc(EPD_CHUNK_BYTES, MALLOC_CAP_DMA);
-    if (!s_chunk) return ESP_ERR_NO_MEM;
+    s_chunk[0] = heap_caps_malloc(EPD_CHUNK_BYTES, MALLOC_CAP_DMA);
+    s_chunk[1] = heap_caps_malloc(EPD_CHUNK_BYTES, MALLOC_CAP_DMA);
+    if (!s_chunk[0] || !s_chunk[1]) {
+        heap_caps_free(s_chunk[0]);
+        heap_caps_free(s_chunk[1]);
+        s_chunk[0] = NULL;
+        s_chunk[1] = NULL;
+        return ESP_ERR_NO_MEM;
+    }
     err = spi_bus_initialize(EPD_HOST, &bus, SPI_DMA_CH_AUTO);
+    if (err == ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "EPD SPI bus already initialized; reusing shared bus");
+        err = ESP_OK;
+    }
     if (err == ESP_OK) err = spi_bus_add_device(EPD_HOST, &dev, &s_spi);
+    if (err != ESP_OK) {
+        heap_caps_free(s_chunk[0]);
+        heap_caps_free(s_chunk[1]);
+        s_chunk[0] = NULL;
+        s_chunk[1] = NULL;
+    }
     return err;
 }
 
@@ -208,6 +279,12 @@ static esp_err_t ssd1677_set_window(void) {
 static esp_err_t ssd1677_update(const uint8_t *frame, const uint8_t *prev, bool full) {
     if (!frame || !prev) return ESP_ERR_INVALID_ARG;
     full = full || s_full_needed;
+    if (!full && s_partial_prepared && memcmp(frame, prev, EPD_FRAME_BYTES) == 0) {
+        return ESP_OK;
+    }
+    const uint32_t frame_hash = epd_frame_hash(frame);
+    const bool skip_prev_26 = (!full && s_partial_prepared && s_ram26_valid &&
+                               s_ram26_hash == epd_frame_hash(prev));
     gpio_set_level(EPD_PIN_EN, 1);
     esp_err_t err = ESP_OK;
     if (full || !s_partial_prepared) {
@@ -230,7 +307,7 @@ static esp_err_t ssd1677_update(const uint8_t *frame, const uint8_t *prev, bool 
         if (err == ESP_OK) err = epd_wait_idle();
     }
     if (err == ESP_OK) err = ssd1677_set_window();
-    if (err == ESP_OK) err = epd_frame(0x26, full ? frame : prev);
+    if (err == ESP_OK && !skip_prev_26) err = epd_frame(0x26, full ? frame : prev);
     if (err == ESP_OK) err = epd_frame(0x24, frame);
     const uint8_t update_control[] = {0, 0};
     if (err == ESP_OK && !full) err = epd_cmd(0x21, update_control, sizeof(update_control));
@@ -241,9 +318,10 @@ static esp_err_t ssd1677_update(const uint8_t *frame, const uint8_t *prev, bool 
     if (err == ESP_OK) err = epd_wait_idle();
     if (err == ESP_OK && !full) err = ssd1677_set_window();
     if (err == ESP_OK && !full) err = epd_frame(0x26, frame);
-    if (err == ESP_OK && !full) err = epd_frame(0x24, frame);
     s_full_needed = err != ESP_OK;
     s_partial_prepared = err == ESP_OK && !full;
+    s_ram26_valid = (err == ESP_OK);
+    if (err == ESP_OK) s_ram26_hash = frame_hash;
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "e-paper refresh failed: %s", esp_err_to_name(err));
         return err;
@@ -285,6 +363,7 @@ static esp_err_t ssd1677_update_gray4(const uint8_t *frame) {
     if (err == ESP_OK) err = epd_wait_idle();
     s_full_needed = true;
     s_partial_prepared = false;
+    s_ram26_valid = false;
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "e-paper gray4 refresh failed: %s", esp_err_to_name(err));
         return err;

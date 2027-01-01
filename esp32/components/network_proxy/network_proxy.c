@@ -67,7 +67,7 @@ static bool string_field(const cJSON *o, const char *name, char *out, size_t cap
     const cJSON *v = cJSON_GetObjectItemCaseSensitive(o, name);
     if (!v) return true;
     if (!cJSON_IsString(v) || strlen(v->valuestring) >= cap) return false;
-    strcpy(out, v->valuestring);
+    strlcpy(out, v->valuestring, cap);
     return true;
 }
 
